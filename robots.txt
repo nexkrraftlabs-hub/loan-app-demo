@@ -1,0 +1,11 @@
+User-agent: *
+Allow: /
+Disallow: /admin/
+Disallow: /dashboard/
+Disallow: /login.html
+Disallow: /register.html
+Disallow: /supabase/
+Disallow: /scripts/
+Disallow: /tests/
+
+Sitemap: https://srsfinancial.in/sitemap.xml

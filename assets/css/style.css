@@ -7,35 +7,38 @@
 @import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Manrope:wght@500;600;700;800&display=swap');
 
 :root {
-  --fb-primary: #11355E;
-  --fb-navy-deep: #0A1F38;
-  --fb-navy-light: #1A4778;
-  --fb-green: #00A878;
-  --fb-green-hover: #008f66;
-  --fb-green-light: #E8F7F1;
-  --fb-green-subtle: #F0FAF6;
+  --fb-primary: #0F2544;
+  --fb-navy-deep: #09172E;
+  --fb-navy-light: #1A3A68;
+  --srs-blue: #1D4ED8;
+  --srs-blue-subtle: #EFF6FF;
+  --fb-green: #059669;
+  --fb-green-hover: #047857;
+  --fb-green-light: #ECFDF5;
+  --fb-green-subtle: #F0FDF4;
   --srs-gold: #C6923B;
   --srs-gold-hover: #AF7F2F;
   --srs-gold-light: #FDF7EC;
   --srs-gold-subtle: #FAF0DC;
-  --fb-bg: #F5F7FA;
+  --fb-bg: #F8FAFC;
   --fb-card-bg: #FFFFFF;
-  --fb-text: #192B40;
-  --fb-text-muted: #718096;
-  --fb-border: #E5EAF0;
-  --fb-warning: #F59E0B;
-  --fb-danger: #DC3545;
+  --fb-text: #0F172A;
+  --fb-text-muted: #64748B;
+  --fb-border: #E2E8F0;
+  --fb-warning: #D97706;
+  --fb-danger: #DC2626;
   --fb-info: #0284C7;
-  --fb-purple: #7C3AED;
+  --fb-purple: #6366F1;
   
   --fb-radius-sm: 8px;
   --fb-radius: 14px;
   --fb-radius-lg: 20px;
   --fb-radius-pill: 50px;
   
-  --fb-shadow-sm: 0 2px 8px rgba(11, 29, 51, 0.04);
-  --fb-shadow: 0 6px 20px rgba(11, 29, 51, 0.06);
-  --fb-shadow-lg: 0 16px 36px rgba(11, 29, 51, 0.10);
+  --fb-shadow-sm: 0 2px 8px rgba(15, 37, 68, 0.04);
+  --fb-shadow: 0 6px 20px rgba(15, 37, 68, 0.06);
+  --fb-shadow-md: 0 10px 26px rgba(15, 37, 68, 0.08);
+  --fb-shadow-lg: 0 16px 36px rgba(15, 37, 68, 0.11);
   --fb-transition: all 0.25s cubic-bezier(0.16, 1, 0.3, 1);
 }
 
@@ -1513,3 +1516,158 @@ a:hover {
   transform: translateY(0);
 }
 
+
+/* ==========================================================================
+   UPGRADED FINTECH CARDS, LENDING PARTNERS, FLOATING ACTIONS & TABLES
+   ========================================================================== */
+.srs-service-card,
+.srs-housing-card {
+  border-radius: 16px;
+  border: 1px solid var(--fb-border);
+  background: #FFFFFF;
+  transition: var(--fb-transition);
+}
+
+.srs-service-card:hover,
+.srs-housing-card:hover {
+  transform: translateY(-4px);
+  border-color: var(--srs-blue);
+  box-shadow: var(--fb-shadow-md);
+}
+
+.srs-service-icon {
+  width: 52px;
+  height: 52px;
+  border-radius: 14px;
+  background: var(--srs-blue-subtle);
+  color: var(--srs-blue);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 1.35rem;
+  flex-shrink: 0;
+}
+
+.srs-partner-card {
+  background: #FFFFFF;
+  border: 1px solid var(--fb-border);
+  border-radius: 14px;
+  padding: 16px 14px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  transition: var(--fb-transition);
+  text-align: center;
+}
+
+.srs-partner-card:hover {
+  border-color: var(--srs-blue);
+  box-shadow: var(--fb-shadow-sm);
+  transform: translateY(-2px);
+}
+
+.srs-partner-logo {
+  width: 100%;
+  max-width: 190px;
+  height: 44px;
+  object-fit: contain;
+}
+
+.srs-partner-meta .badge {
+  font-size: 0.68rem;
+  font-weight: 600;
+}
+
+.srs-floating-contacts {
+  position: fixed;
+  right: 20px;
+  bottom: 22px;
+  z-index: 1065;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  transition: bottom 0.25s ease;
+}
+
+.srs-floating-contacts.tray-offset {
+  bottom: 84px;
+}
+
+.srs-float-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 16px;
+  border-radius: 999px;
+  color: #FFFFFF !important;
+  font-family: 'Manrope', sans-serif;
+  font-weight: 700;
+  font-size: 0.85rem;
+  box-shadow: 0 8px 22px rgba(15, 37, 68, 0.24);
+  transition: transform 0.2s ease, box-shadow 0.2s ease;
+}
+
+.srs-float-btn:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 12px 26px rgba(15, 37, 68, 0.30);
+}
+
+.srs-float-wa {
+  background: #16A34A;
+}
+
+.srs-float-call {
+  background: #0F2544;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+}
+
+.cursor-pointer {
+  cursor: pointer;
+}
+
+.text-navy {
+  color: var(--fb-primary) !important;
+}
+
+@media (max-width: 575.98px) {
+  .srs-floating-contacts {
+    right: 12px;
+    bottom: 14px;
+    gap: 8px;
+  }
+  .srs-float-btn {
+    padding: 10px 13px;
+  }
+  .srs-float-label {
+    display: none;
+  }
+  .srs-float-btn i {
+    font-size: 1.2rem;
+  }
+}
+
+/* Mobile-safe table & flex-grid overflow guards */
+.row > * {
+  min-width: 0;
+}
+
+.card,
+.table-responsive {
+  max-width: 100%;
+  min-width: 0;
+}
+
+.srs-scroll-table {
+  max-height: 290px;
+  overflow-x: auto;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+.badge {
+  max-width: 100%;
+  white-space: normal;
+  text-align: left;
+}

@@ -1,124 +1,91 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Statement Uploads | SRS Admin Console</title>
+  <meta name="robots" content="noindex, nofollow">
   <link rel="icon" type="image/png" href="../assets/images/favicon.png">
   <link rel="shortcut icon" href="../favicon.ico" type="image/x-icon">
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Statement Demo Logs — SRS Financial Solutions — Admin Console Admin</title>
-  
   <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css">
   <link rel="stylesheet" href="../assets/css/style.css">
   <link rel="stylesheet" href="../assets/css/dashboard.css">
   <link rel="stylesheet" href="../assets/css/responsive.css">
 </head>
-<body>
+<body style="visibility: hidden;">
 
   <div class="fb-dash-wrapper">
     <aside class="fb-dash-sidebar" id="adminSidebar">
       <div class="fb-dash-brand">
-                <a class="fb-brand text-white text-decoration-none d-flex align-items-center gap-2" href="../index.html">
+        <a class="fb-brand text-white text-decoration-none d-flex align-items-center gap-2" href="../index.html">
           <img src="../assets/images/logo.png" alt="SRS Financial Solutions" class="srs-logo-dash">
           <div class="d-flex flex-column">
-            <span class="fw-bold" style="font-size: 1.05rem; color: #FFFFFF; line-height: 1.1;">SRS <span style="color: #C6923B;">Admin</span></span>
-            <span class="text-white-50" style="font-size: 0.65rem; letter-spacing: 0.8px;">MANAGEMENT CONSOLE</span>
+            <span class="fw-bold" style="font-size: 1.02rem; color: #FFFFFF; line-height: 1.1;">SRS <span style="color: #C6923B;">Admin</span></span>
+            <span class="text-white-50" style="font-size: 0.62rem; letter-spacing: 0.8px;">MANAGEMENT CONSOLE</span>
           </div>
         </a>
       </div>
-      <ul class="fb-dash-menu">
-        <li class="fb-dash-menu-header">Overview</li>
-        <li class="fb-dash-menu-item"><a href="index.html" class="fb-dash-menu-link"><i class="bi bi-speedometer2"></i> Dashboard</a></li>
-        <li class="fb-dash-menu-item"><a href="analytics.html" class="fb-dash-menu-link"><i class="bi bi-graph-up-arrow"></i> Analytics & KPIs</a></li>
-        <li class="fb-dash-menu-header mt-3">Pipeline & Customers</li>
-        <li class="fb-dash-menu-item"><a href="applications.html" class="fb-dash-menu-link"><i class="bi bi-file-earmark-check"></i> Applications</a></li>
-        <li class="fb-dash-menu-item"><a href="leads.html" class="fb-dash-menu-link"><i class="bi bi-funnel"></i> Lead Management</a></li>
-        <li class="fb-dash-menu-item"><a href="users.html" class="fb-dash-menu-link"><i class="bi bi-people"></i> Users</a></li>
-        <li class="fb-dash-menu-header mt-3">Catalog Management (CRUD)</li>
-        <li class="fb-dash-menu-item"><a href="loans.html" class="fb-dash-menu-link"><i class="bi bi-wallet2"></i> Loan Products</a></li>
-        <li class="fb-dash-menu-item"><a href="credit-cards.html" class="fb-dash-menu-link"><i class="bi bi-credit-card-2-front"></i> Credit Cards</a></li>
-        <li class="fb-dash-menu-item"><a href="statements.html" class="fb-dash-menu-link active"><i class="bi bi-file-earmark-spreadsheet"></i> Statement Logs</a></li>
-        <li class="fb-dash-menu-header mt-3">Configuration</li>
-        <li class="fb-dash-menu-item"><a href="settings.html" class="fb-dash-menu-link"><i class="bi bi-gear"></i> System Settings</a></li>
-      </ul>
-      <div class="fb-dash-user-card">
-        <div class="fb-dash-avatar bg-primary">AD</div>
-        <div class="overflow-hidden">
-          <div class="fw-bold text-white small text-truncate">System Admin</div>
-          <small class="text-muted" style="font-size:0.75rem;">Super Administrator</small>
-        </div>
-        <a href="../login.html" class="text-danger ms-auto fs-5" title="Exit Admin"><i class="bi bi-box-arrow-right"></i></a>
-      </div>
+
+      <ul class="fb-dash-menu"></ul>
+
+      <div class="fb-dash-user-card"></div>
     </aside>
 
     <main class="fb-dash-main">
       <header class="fb-dash-topbar">
-        <h5 class="fw-bold text-navy mb-0">Statement Analyzer Processing Sessions</h5>
-        <button class="btn btn-sm btn-outline-danger" onclick="showToast('Purged simulated session logs.', 'info')">
-          <i class="bi bi-trash3 me-1"></i> Purge Session Logs
-        </button>
+        <div>
+          <h5 class="fw-bold text-navy mb-0">Bank Statement Upload Records</h5>
+          <small class="text-muted">Privacy-first tracking, reconciliation audit, signed downloads & retention purge</small>
+        </div>
+        <div class="d-flex align-items-center gap-2 flex-wrap">
+          <button type="button" class="btn btn-sm btn-outline-danger" id="btnPurgeExpiredStatements"><i class="bi bi-trash3 me-1"></i> Purge Expired Files</button>
+          <a href="../index.html" class="btn btn-sm btn-light border"><i class="bi bi-globe me-1"></i> Website</a>
+        </div>
       </header>
 
       <div class="fb-dash-content">
-        <div class="alert alert-secondary py-2 small mb-4">
-          <i class="bi bi-shield-lock me-1"></i> <strong>Zero Data Retention Architecture:</strong> Per SRS Financial Solutions privacy policy, raw statement text, transactions and personal descriptions are NEVER saved to database logs. Only aggregated anonymous session metadata is stored.
-        </div>
-
-        <div class="card border shadow-sm p-4" style="border-radius:16px;">
-          <h5 class="fw-bold text-navy mb-3">Recent Anonymous Analysis Sessions</h5>
-          <div class="table-responsive">
-            <table class="table table-hover align-middle mb-0">
-              <thead class="table-light">
-                <tr>
-                  <th>Session ID</th>
-                  <th>Bank Format</th>
-                  <th>Total Parsed Rows</th>
-                  <th>Detected Salary Source</th>
-                  <th>Savings Rate</th>
-                  <th>Execution Mode</th>
-                  <th>Timestamp</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr>
-                  <td class="fw-bold text-navy">#SSN-88219</td>
-                  <td><span class="badge bg-light text-primary border">HDFC Bank CSV</span></td>
-                  <td>60 Transactions</td>
-                  <td>Infosys Limited</td>
-                  <td class="fw-bold text-success">31.3%</td>
-                  <td><span class="badge bg-success-subtle text-success">Client-Side Memory</span></td>
-                  <td class="small text-muted">08 Mar 2026, 01:20 AM</td>
-                </tr>
-                <tr>
-                  <td class="fw-bold text-navy">#SSN-77341</td>
-                  <td><span class="badge bg-light text-primary border">ICICI PDF</span></td>
-                  <td>45 Transactions</td>
-                  <td>TCS e-Services</td>
-                  <td class="fw-bold text-success">24.8%</td>
-                  <td><span class="badge bg-success-subtle text-success">Client-Side Memory</span></td>
-                  <td class="small text-muted">07 Mar 2026, 06:14 PM</td>
-                </tr>
-                <tr>
-                  <td class="fw-bold text-navy">#SSN-66490</td>
-                  <td><span class="badge bg-light text-primary border">SBI Excel</span></td>
-                  <td>78 Transactions</td>
-                  <td>Self-Employed Credit</td>
-                  <td class="fw-bold text-warning">14.2%</td>
-                  <td><span class="badge bg-success-subtle text-success">Client-Side Memory</span></td>
-                  <td class="small text-muted">06 Mar 2026, 02:45 PM</td>
-                </tr>
-              </tbody>
-            </table>
+        
+      <div class="alert alert-light border small mb-4">
+        <i class="bi bi-shield-lock-fill text-success me-1"></i>
+        Raw bank statement files are NEVER public. Files uploaded with explicit advisor consent reside in a private Supabase Storage bucket accessible only via 60-second signed URLs for verified administrators.
+      </div>
+      <div class="card border shadow-sm p-4" style="border-radius:16px;">
+        <div class="row g-2 mb-3">
+          <div class="col-md-4"><input type="text" id="stmtFilterSearch" class="form-control form-control-sm" placeholder="Search upload ID, file, bank, or customer..."></div>
+          <div class="col-md-3">
+            <select id="stmtFilterStatus" class="form-select form-select-sm">
+              <option value="ALL">All Statuses</option>
+              <option value="success">Success</option>
+              <option value="warning">Warning / Partial</option>
+              <option value="failed">Failed</option>
+              <option value="pending">Pending</option>
+            </select>
           </div>
+          <div class="col-md-2"><input type="date" id="stmtFilterFrom" class="form-control form-control-sm" title="From Date"></div>
+          <div class="col-md-2"><input type="date" id="stmtFilterTo" class="form-control form-control-sm" title="To Date"></div>
         </div>
+        <div class="table-responsive">
+          <table class="table table-hover align-middle mb-0">
+            <thead class="table-light">
+              <tr><th>Upload ID</th><th>File</th><th>Customer</th><th>Bank &amp; Period</th><th>Uploaded At</th><th>Status</th><th>Actions</th></tr>
+            </thead>
+            <tbody id="adminUploadsTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+    
       </div>
     </main>
   </div>
 
   <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
+  
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <script src="../assets/js/supabase-config.js"></script>
+  <script src="../assets/js/supabase-client.js"></script>
   <script src="../assets/js/main.js"></script>
   <script src="../assets/js/admin.js"></script>
 </body>
 </html>
-

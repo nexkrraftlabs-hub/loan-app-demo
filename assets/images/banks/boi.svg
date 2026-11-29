@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 220 48" role="img" aria-label="Bank of India">
+  <rect x="10" y="10" width="28" height="28" rx="14" fill="#0054A6"/><polygon points="24,14 27,22 35,22 28,27 31,35 24,30 17,35 20,27 13,22 21,22" fill="#F36F21"/>
+  <text x="48" y="22" font-family="Inter, Segoe UI, Arial, sans-serif" font-size="13" font-weight="800" fill="#0F172A">Bank of India</text>
+  <text x="48" y="35" font-family="Inter, Segoe UI, Arial, sans-serif" font-size="8.5" font-weight="700" letter-spacing="0.6" fill="#64748B">BOI • INDIA</text>
+</svg>

@@ -1,0 +1,1412 @@
+/**
+ * SRS Financial Solutions — Centralized Indian Bank Statement Parser & Financial Engine
+ * Dual-environment module (Browser global `window.SRSStatementEngine` + Node CommonJS/ESM interop).
+ *
+ * Key guarantees:
+ * - All monetary arithmetic uses exact integer paise (no IEEE-754 floating-point drift).
+ * - Multi-bank dynamic header & column normalization (PDF, XLSX/XLS, CSV, OCR).
+ * - Never fabricates missing amounts or balances.
+ * - Daily Closing Balance ABB with carry-forward across zero-transaction days.
+ * - Context-aware ACH, ECS/ECH, Return/Bounce, Self-Transfer, Repeated Txn & Reconciliation.
+ */
+(function (root, factory) {
+  if (typeof module === 'object' && module.exports) {
+    module.exports = factory();
+  } else {
+    root.SRSStatementEngine = factory();
+  }
+})(typeof globalThis !== 'undefined' ? globalThis : this, function () {
+  'use strict';
+
+  /* ==========================================================================
+     1. DECIMAL-SAFE MONETARY ARITHMETIC (INTEGER PAISE)
+     ========================================================================== */
+  function parseAmountToPaise(raw) {
+    if (raw === null || raw === undefined) return null;
+    if (typeof raw === 'number') {
+      if (!Number.isFinite(raw)) return null;
+      return Math.round(raw * 100);
+    }
+
+    let str = String(raw).trim();
+    if (!str || str === '-' || str === '--' || str === '—' || /^n\/?a$/i.test(str) || /^nil$/i.test(str)) {
+      return null;
+    }
+
+    let sign = 1;
+    // Parenthesized negatives like (1,250.50)
+    if (/^\(.*\)$/.test(str)) {
+      sign = -1;
+      str = str.slice(1, -1).trim();
+    }
+    // Trailing minus like 1250.50-
+    if (str.endsWith('-')) {
+      sign = -1;
+      str = str.slice(0, -1).trim();
+    }
+    // Leading minus or plus
+    if (str.startsWith('-')) {
+      sign = -1;
+      str = str.slice(1).trim();
+    } else if (str.startsWith('+')) {
+      str = str.slice(1).trim();
+    }
+
+    // Strip currency symbols & Cr/Dr markers (note: caller handles Dr/Cr meaning where relevant)
+    str = str
+      .replace(/[₹$]/g, '')
+      .replace(/\b(INR|RS\.?|CR\.?|DR\.?)\b/gi, '')
+      .replace(/,/g, '')
+      .replace(/\s+/g, '');
+
+    if (!str) return null;
+    const match = str.match(/^(\d+)(?:\.(\d+))?$/);
+    if (!match) return null;
+
+    const whole = Number(match[1]);
+    if (!Number.isSafeInteger(whole)) return null;
+
+    const fracRaw = match[2] || '';
+    const fracPadded = (fracRaw + '000').slice(0, 3);
+    let paisePart = Number(fracPadded.slice(0, 2));
+    const thirdDigit = Number(fracPadded[2]);
+    if (thirdDigit >= 5) paisePart += 1;
+
+    const total = whole * 100 + paisePart;
+    return sign * total;
+  }
+
+  function parseBalanceWithDrCr(raw) {
+    if (raw === null || raw === undefined) return null;
+    if (typeof raw === 'number') return parseAmountToPaise(raw);
+    const s = String(raw).trim();
+    if (!s) return null;
+    const isDr = /\bDR\.?$/i.test(s) || /\(DR\)/i.test(s);
+    const paise = parseAmountToPaise(s);
+    if (paise === null) return null;
+    if (isDr && paise > 0) return -paise;
+    return paise;
+  }
+
+  function paiseToRupees(paise) {
+    if (paise === null || paise === undefined || !Number.isFinite(paise)) return null;
+    return Number((paise / 100).toFixed(2));
+  }
+
+  function formatINR(paise, opts = {}) {
+    if (paise === null || paise === undefined || !Number.isFinite(paise)) {
+      return opts.fallback || 'N/A';
+    }
+    const neg = paise < 0;
+    const absRupees = Math.abs(paise) / 100;
+    const showDecimals = opts.decimals !== undefined ? opts.decimals : (Math.abs(paise) % 100 !== 0 || opts.alwaysDecimals);
+    const formatted = absRupees.toLocaleString('en-IN', {
+      minimumFractionDigits: showDecimals ? 2 : 0,
+      maximumFractionDigits: 2
+    });
+    const prefix = opts.noSymbol ? '' : '₹ ';
+    return `${neg ? '-' : ''}${prefix}${formatted}`;
+  }
+
+  /* ==========================================================================
+     2. DATE PARSING & NORMALIZATION (INDIAN DD/MM/YYYY PREFERENCE)
+     ========================================================================== */
+  const MONTHS = {
+    jan: 1, january: 1,
+    feb: 2, february: 2,
+    mar: 3, march: 3,
+    apr: 4, april: 4,
+    may: 5,
+    jun: 6, june: 6,
+    jul: 7, july: 7,
+    aug: 8, august: 8,
+    sep: 9, sept: 9, september: 9,
+    oct: 10, october: 10,
+    nov: 11, november: 11,
+    dec: 12, december: 12
+  };
+
+  function pad2(n) {
+    return String(n).padStart(2, '0');
+  }
+
+  function isValidYMD(y, m, d) {
+    if (y < 1970 || y > 2100 || m < 1 || m > 12 || d < 1 || d > 31) return false;
+    const dt = new Date(Date.UTC(y, m - 1, d));
+    return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+  }
+
+  function normalizeYear(y) {
+    if (y < 100) return y >= 70 ? 1900 + y : 2000 + y;
+    return y;
+  }
+
+  function excelSerialToIso(serial) {
+    if (typeof serial !== 'number' || serial < 20000 || serial > 80000) return null;
+    const utcDays = Math.floor(serial - 25569);
+    const dt = new Date(utcDays * 86400000);
+    if (Number.isNaN(dt.getTime())) return null;
+    return `${dt.getUTCFullYear()}-${pad2(dt.getUTCMonth() + 1)}-${pad2(dt.getUTCDate())}`;
+  }
+
+  function parseDateToISO(raw, preferMDY = false) {
+    if (raw === null || raw === undefined) return null;
+    if (typeof raw === 'number') return excelSerialToIso(raw);
+    if (raw instanceof Date && !Number.isNaN(raw.getTime())) {
+      return `${raw.getFullYear()}-${pad2(raw.getMonth() + 1)}-${pad2(raw.getDate())}`;
+    }
+
+    let str = String(raw).trim();
+    if (!str) return null;
+    // Strip trailing time like "15/01/2026 14:22:10" or "2026-01-15T10:00:00Z"
+    str = str.replace(/[T ]\d{1,2}:\d{2}(:\d{2})?(\.\d+)?Z?$/i, '').trim();
+
+    // Pure numeric Excel serial string
+    if (/^\d{5}$/.test(str)) {
+      return excelSerialToIso(Number(str));
+    }
+
+    // YYYY-MM-DD or YYYY/MM/DD
+    let m = str.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$/);
+    if (m) {
+      const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]);
+      if (isValidYMD(y, mo, d)) return `${y}-${pad2(mo)}-${pad2(d)}`;
+    }
+
+    // DD-MMM-YYYY or DD MMM YYYY or DD-MMM-YY or DD/MMM/YYYY
+    m = str.match(/^(\d{1,2})[\s./-]+([A-Za-z]{3,9})[\s./-]+(\d{2,4})$/);
+    if (m) {
+      const d = Number(m[1]);
+      const mo = MONTHS[m[2].toLowerCase()];
+      const y = normalizeYear(Number(m[3]));
+      if (mo && isValidYMD(y, mo, d)) return `${y}-${pad2(mo)}-${pad2(d)}`;
+    }
+
+    // MMM DD, YYYY
+    m = str.match(/^([A-Za-z]{3,9})\s+(\d{1,2}),?\s+(\d{2,4})$/);
+    if (m) {
+      const mo = MONTHS[m[1].toLowerCase()];
+      const d = Number(m[2]);
+      const y = normalizeYear(Number(m[3]));
+      if (mo && isValidYMD(y, mo, d)) return `${y}-${pad2(mo)}-${pad2(d)}`;
+    }
+
+    // Numeric DD/MM/YYYY, DD-MM-YYYY, DD.MM.YY (or MDY if flagged)
+    m = str.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2,4})$/);
+    if (m) {
+      const a = Number(m[1]);
+      const b = Number(m[2]);
+      const y = normalizeYear(Number(m[3]));
+      let d = a, mo = b;
+      if (preferMDY || (b > 12 && a <= 12)) {
+        mo = a;
+        d = b;
+      }
+      if (isValidYMD(y, mo, d)) return `${y}-${pad2(mo)}-${pad2(d)}`;
+      // Fallback flip
+      if (isValidYMD(y, a, b)) return `${y}-${pad2(a)}-${pad2(b)}`;
+    }
+
+    return null;
+  }
+
+  function detectPreferMDY(rawDates) {
+    let sawSecondGt12 = false;
+    let sawFirstGt12 = false;
+    for (const r of rawDates) {
+      const s = String(r || '').trim().replace(/[T ]\d{1,2}:\d{2}.*$/, '');
+      const m = s.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2,4})$/);
+      if (!m) continue;
+      const a = Number(m[1]), b = Number(m[2]);
+      if (a > 12) sawFirstGt12 = true;
+      if (b > 12) sawSecondGt12 = true;
+    }
+    return sawSecondGt12 && !sawFirstGt12;
+  }
+
+  /* ==========================================================================
+     3. BANK & ACCOUNT METADATA DETECTION
+     ========================================================================== */
+  const BANK_SIGNATURES = [
+    { name: 'State Bank of India', patterns: [/STATE BANK OF INDIA/i, /\bSBI\b/i, /\bSBIN0\w+/i] },
+    { name: 'HDFC Bank', patterns: [/HDFC BANK/i, /\bHDFC0\w+/i] },
+    { name: 'ICICI Bank', patterns: [/ICICI BANK/i, /\bICIC0\w+/i] },
+    { name: 'Axis Bank', patterns: [/AXIS BANK/i, /\bUTIB0\w+/i] },
+    { name: 'Kotak Mahindra Bank', patterns: [/KOTAK MAHINDRA/i, /\bKKBK0\w+/i] },
+    { name: 'Punjab National Bank', patterns: [/PUNJAB NATIONAL BANK/i, /\bPNB\b/i, /\bPUNB0\w+/i] },
+    { name: 'Bank of Baroda', patterns: [/BANK OF BARODA/i, /\bBARB0\w+/i] },
+    { name: 'Canara Bank', patterns: [/CANARA BANK/i, /\bCNRB0\w+/i] },
+    { name: 'Union Bank of India', patterns: [/UNION BANK OF INDIA/i, /\bUBIN0\w+/i] },
+    { name: 'Bank of India', patterns: [/\bBANK OF INDIA\b/i, /\bBKID0\w+/i] },
+    { name: 'Indian Bank', patterns: [/\bINDIAN BANK\b/i, /\bIDIB0\w+/i] },
+    { name: 'IDFC FIRST Bank', patterns: [/IDFC\s*FIRST/i, /\bIDFB0\w+/i] },
+    { name: 'Federal Bank', patterns: [/FEDERAL BANK/i, /\bFDRL0\w+/i] },
+    { name: 'IndusInd Bank', patterns: [/INDUSIND BANK/i, /\bINDB0\w+/i] },
+    { name: 'Yes Bank', patterns: [/YES BANK/i, /\bYESB0\w+/i] },
+    { name: 'AU Small Finance Bank', patterns: [/AU SMALL FINANCE/i, /\bAUBL0\w+/i] },
+    { name: 'Standard Chartered', patterns: [/STANDARD CHARTERED/i, /\bSCBL0\w+/i] }
+  ];
+
+  function detectBankName(text, fileName = '') {
+    const headerSlice = String(text || '').split(/\r?\n/).slice(0, 5).join('\n').slice(0, 500);
+    // 1. Prefer bank name / IFSC appearing in the statement header before transaction rows
+    for (const bank of BANK_SIGNATURES) {
+      if (bank.patterns.some(rx => rx.test(headerSlice))) {
+        return bank.name;
+      }
+    }
+    // 2. Check filename hints (e.g. hdfc_q1.pdf, sbi_statement.csv)
+    const fname = String(fileName || '').replace(/[_-]+/g, ' ');
+    for (const bank of BANK_SIGNATURES) {
+      const shortToken = bank.name.split(/\s+/)[0];
+      if (bank.patterns.some(rx => rx.test(fname)) || (shortToken.length >= 3 && new RegExp(`\\b${shortToken}\\b`, 'i').test(fname))) {
+        return bank.name;
+      }
+    }
+    // 3. Fallback to full statement text
+    const fullText = String(text || '');
+    for (const bank of BANK_SIGNATURES) {
+      if (bank.patterns.some(rx => rx.test(fullText))) {
+        return bank.name;
+      }
+    }
+    return 'Indian Bank Statement';
+  }
+
+  function extractMaskedAccount(text) {
+    if (!text) return null;
+    const match = text.match(/(?:a\/c|account|acct)\s*(?:no\.?|number|#|:)?\s*[:\-]?\s*([xX*\d]{6,18})/i);
+    if (!match) return null;
+    const raw = match[1].replace(/\s+/g, '');
+    const last4 = raw.slice(-4);
+    return `XXXX-XXXX-${last4}`;
+  }
+
+  function extractAccountHolderName(text) {
+    if (!text) return null;
+    const m = text.match(/(?:account\s*holder|customer\s*name|name)\s*[:\-]\s*([A-Za-z][A-Za-z.\s]{1,48}?)(?=\s{2,}|\s+(?:Account|A\/C|Acct|Branch|IFSC|Statement|Period|Customer|CIF|Date|Mobile|Address)\b|\r|\n|$)/i);
+    if (!m) return null;
+    return m[1].replace(/\s+/g, ' ').trim();
+  }
+
+  function extractHeaderBalances(text) {
+    const res = { openingBalancePaise: null, closingBalancePaise: null };
+    if (!text) return res;
+    const openMatch = text.match(/(?:opening|brought\s*forward|b\/f|initial)\s*(?:balance|bal)?\s*[:\-]?\s*([₹RsINR\d,.\s()-]+(?:Cr|Dr)?)/i);
+    if (openMatch) {
+      const p = parseBalanceWithDrCr(openMatch[1]);
+      if (p !== null) res.openingBalancePaise = p;
+    }
+    const closeMatch = text.match(/(?:closing|ending|carried\s*forward|c\/f|final)\s*(?:balance|bal)?\s*[:\-]?\s*([₹RsINR\d,.\s()-]+(?:Cr|Dr)?)/i);
+    if (closeMatch) {
+      const p = parseBalanceWithDrCr(closeMatch[1]);
+      if (p !== null) res.closingBalancePaise = p;
+    }
+    return res;
+  }
+
+  /* ==========================================================================
+     4. FLEXIBLE HEADER MAPPING & ROW NORMALIZATION (CSV / XLSX / 2D ARRAYS)
+     ========================================================================== */
+  const HEADER_SYNONYMS = {
+    date: ['date', 'txn date', 'transaction date', 'tran date', 'tx date', 'post date', 'posting date', 'txn dt', 'tran dt', 'trans date'],
+    valueDate: ['value date', 'val date', 'value dt', 'val dt'],
+    description: ['description', 'narration', 'particulars', 'transaction particulars', 'remarks', 'details', 'txn details', 'transaction remarks', 'memo', 'transaction description'],
+    reference: ['ref no', 'reference', 'reference no', 'chq/ref no', 'chq./ref.no.', 'cheque no', 'utr', 'ref/cheque no', 'transaction id', 'txn ref', 'inst no', 'chq no'],
+    debit: ['debit', 'debit amount', 'withdrawal', 'withdrawal amt', 'withdrawal amt.', 'withdrawals', 'dr', 'dr.', 'debit(rs)', 'debit (inr)', 'debit amt'],
+    credit: ['credit', 'credit amount', 'deposit', 'deposit amt', 'deposit amt.', 'deposits', 'cr', 'cr.', 'credit(rs)', 'credit (inr)', 'credit amt'],
+    amount: ['amount', 'txn amount', 'transaction amount', 'amount(inr)', 'amount (rs)'],
+    type: ['type', 'dr/cr', 'cr/dr', 'txn type', 'transaction type', 'd/c'],
+    balance: ['balance', 'closing balance', 'running balance', 'available balance', 'bal', 'balance(inr)', 'balance (rs)', 'closing bal']
+  };
+
+  function normHeaderCell(h) {
+    return String(h || '')
+      .toLowerCase()
+      .replace(/\(inr\)|\(rs\.?\)|₹/g, '')
+      .replace(/[^a-z0-9/ ]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  function mapHeaderColumns(rowCells) {
+    const map = {};
+    const scores = {};
+
+    rowCells.forEach((cell, idx) => {
+      const norm = normHeaderCell(cell);
+      if (!norm) return;
+      for (const [field, aliases] of Object.entries(HEADER_SYNONYMS)) {
+        for (const alias of aliases) {
+          if (norm === alias || norm.startsWith(alias + ' ') || norm.endsWith(' ' + alias)) {
+            const score = norm === alias ? 3 : 1;
+            if (!scores[field] || score > scores[field]) {
+              map[field] = idx;
+              scores[field] = score;
+            }
+          }
+        }
+      }
+    });
+
+    // If debit & credit matched same col accidentally, clear
+    if (map.debit !== undefined && map.debit === map.credit) {
+      delete map.debit;
+      delete map.credit;
+    }
+
+    return map;
+  }
+
+  function findHeaderRowIndex(matrix) {
+    let bestIdx = -1;
+    let bestScore = 0;
+    const limit = Math.min(matrix.length, 45);
+    for (let i = 0; i < limit; i++) {
+      const row = matrix[i];
+      if (!Array.isArray(row) || row.length < 3) continue;
+      const map = mapHeaderColumns(row);
+      const hasDate = map.date !== undefined;
+      const hasDesc = map.description !== undefined;
+      const hasMoney = (map.debit !== undefined && map.credit !== undefined) || map.amount !== undefined || map.debit !== undefined || map.credit !== undefined;
+      const score = (hasDate ? 2 : 0) + (hasDesc ? 2 : 0) + (hasMoney ? 2 : 0) + (map.balance !== undefined ? 1 : 0) + (map.reference !== undefined ? 0.5 : 0);
+      if (score > bestScore && score >= 4) {
+        bestScore = score;
+        bestIdx = i;
+      }
+    }
+    return bestIdx;
+  }
+
+  function isSummaryOrHeaderNoise(desc, rawRowText) {
+    const d = String(desc || '').trim();
+    const combined = `${d} ${rawRowText || ''}`.trim();
+    if (!combined) return 'empty';
+
+    if (/^(opening\s*balance|b\/f|brought\s*forward|balance\s*b\/f)\b/i.test(d)) return 'opening_balance';
+    if (/^(closing\s*balance|c\/f|carried\s*forward|balance\s*c\/f|ending\s*balance)\b/i.test(d)) return 'closing_balance';
+    if (/^(total|sub\s*total|grand\s*total|statement\s*total|page\s*total|closing\s*summary)\b/i.test(d)) return 'summary';
+    if (/^(date|txn\s*date|transaction\s*date)\s*(value\s*date)?\s*(description|narration|particulars)/i.test(combined)) return 'repeated_header';
+    return null;
+  }
+
+  function normalizeMatrixToTransactions(matrix, contextMeta = {}) {
+    const warnings = [];
+    if (!Array.isArray(matrix) || matrix.length === 0) {
+      return { transactions: [], warnings: ['No tabular rows found in statement.'], openingBalancePaise: null, statedClosingBalancePaise: null };
+    }
+
+    const headerIdx = findHeaderRowIndex(matrix);
+    if (headerIdx === -1) {
+      return {
+        transactions: [],
+        warnings: ['Could not identify standard bank statement column headers (Date, Description/Narration, Debit/Credit/Amount).'],
+        openingBalancePaise: null,
+        statedClosingBalancePaise: null
+      };
+    }
+
+    const colMap = mapHeaderColumns(matrix[headerIdx]);
+    const preHeaderText = matrix.slice(0, headerIdx).map(r => (Array.isArray(r) ? r.join(' ') : '')).join('\n');
+    const postText = matrix.slice(headerIdx + 1).map(r => (Array.isArray(r) ? r.join(' ') : '')).join('\n');
+    const fullText = `${preHeaderText}\n${postText}`;
+
+    let detectedBank = contextMeta.bankName || detectBankName(preHeaderText, contextMeta.fileName || '');
+    if (detectedBank === 'Indian Bank Statement') {
+      detectedBank = detectBankName(fullText, contextMeta.fileName || '');
+    }
+    const maskedAccount = contextMeta.maskedAccount || extractMaskedAccount(preHeaderText);
+    const holderName = contextMeta.holderName || extractAccountHolderName(preHeaderText);
+    const headerBals = extractHeaderBalances(preHeaderText);
+
+    let openingBalancePaise = headerBals.openingBalancePaise;
+    let statedClosingBalancePaise = headerBals.closingBalancePaise;
+
+    // Collect raw dates to detect DD/MM vs MM/DD preference
+    const rawDateCol = [];
+    for (let i = headerIdx + 1; i < matrix.length; i++) {
+      const r = matrix[i];
+      if (Array.isArray(r) && colMap.date !== undefined) rawDateCol.push(r[colMap.date]);
+    }
+    const preferMDY = detectPreferMDY(rawDateCol);
+
+    const transactions = [];
+    let skippedSummaryRows = 0;
+    let skippedHeaderRows = 0;
+
+    for (let i = headerIdx + 1; i < matrix.length; i++) {
+      const row = matrix[i];
+      if (!Array.isArray(row) || row.every(c => String(c || '').trim() === '')) continue;
+
+      const rawDate = colMap.date !== undefined ? row[colMap.date] : null;
+      const rawValDate = colMap.valueDate !== undefined ? row[colMap.valueDate] : null;
+      const rawDesc = colMap.description !== undefined ? String(row[colMap.description] || '').replace(/\s+/g, ' ').trim() : '';
+      const rawRef = colMap.reference !== undefined ? String(row[colMap.reference] || '').trim() : '';
+      const rawBal = colMap.balance !== undefined ? row[colMap.balance] : null;
+
+      // Skip repeated header row
+      const rowMapCheck = mapHeaderColumns(row);
+      if (rowMapCheck.date !== undefined && rowMapCheck.description !== undefined && (rowMapCheck.debit !== undefined || rowMapCheck.credit !== undefined || rowMapCheck.amount !== undefined)) {
+        skippedHeaderRows++;
+        continue;
+      }
+
+      const noiseType = isSummaryOrHeaderNoise(rawDesc, row.join(' '));
+      const balPaise = parseBalanceWithDrCr(rawBal);
+
+      if (noiseType === 'opening_balance') {
+        if (balPaise !== null) openingBalancePaise = balPaise;
+        else {
+          const fallbackAmt = parseBalanceWithDrCr(row[colMap.credit] || row[colMap.amount] || row[colMap.debit]);
+          if (fallbackAmt !== null) openingBalancePaise = fallbackAmt;
+        }
+        skippedSummaryRows++;
+        continue;
+      }
+      if (noiseType === 'closing_balance') {
+        if (balPaise !== null) statedClosingBalancePaise = balPaise;
+        else {
+          const fallbackAmt = parseBalanceWithDrCr(row[colMap.credit] || row[colMap.amount] || row[colMap.debit]);
+          if (fallbackAmt !== null) statedClosingBalancePaise = fallbackAmt;
+        }
+        skippedSummaryRows++;
+        continue;
+      }
+      if (noiseType === 'summary' || noiseType === 'repeated_header') {
+        skippedSummaryRows++;
+        continue;
+      }
+
+      const isoDate = parseDateToISO(rawDate, preferMDY);
+      const isoValueDate = parseDateToISO(rawValDate, preferMDY);
+
+      let debitPaise = 0;
+      let creditPaise = 0;
+      let amountDirectionKnown = false;
+
+      if (colMap.debit !== undefined || colMap.credit !== undefined) {
+        const dRaw = colMap.debit !== undefined ? row[colMap.debit] : null;
+        const cRaw = colMap.credit !== undefined ? row[colMap.credit] : null;
+        const dParsed = parseAmountToPaise(dRaw);
+        const cParsed = parseAmountToPaise(cRaw);
+        if (dParsed !== null && dParsed !== 0) {
+          debitPaise = Math.abs(dParsed);
+          amountDirectionKnown = true;
+        }
+        if (cParsed !== null && cParsed !== 0) {
+          creditPaise = Math.abs(cParsed);
+          amountDirectionKnown = true;
+        }
+      } else if (colMap.amount !== undefined) {
+        const aRaw = String(row[colMap.amount] ?? '').trim();
+        const typeRaw = colMap.type !== undefined ? String(row[colMap.type] || '').trim() : '';
+        const aParsed = parseAmountToPaise(aRaw);
+
+        if (aParsed !== null) {
+          const combinedType = `${typeRaw} ${aRaw}`.toUpperCase();
+          if (/\b(DR|DEBIT|WITHDRAWAL|D)\b/.test(combinedType)) {
+            debitPaise = Math.abs(aParsed);
+            amountDirectionKnown = true;
+          } else if (/\b(CR|CREDIT|DEPOSIT|C)\b/.test(combinedType)) {
+            creditPaise = Math.abs(aParsed);
+            amountDirectionKnown = true;
+          } else if (aParsed < 0) {
+            debitPaise = Math.abs(aParsed);
+            amountDirectionKnown = true;
+          } else if (aParsed > 0) {
+            // Check narration direction if no type column
+            if (colMap.type === undefined) {
+              // Signed convention: positive = credit
+              creditPaise = aParsed;
+              amountDirectionKnown = true;
+            } else {
+              // Unclassified if type cell empty
+              amountDirectionKnown = false;
+            }
+          }
+        }
+      }
+
+      // Skip rows that have neither valid date nor amounts (e.g. continuation memo line with no context)
+      if (!isoDate && debitPaise === 0 && creditPaise === 0 && balPaise === null) {
+        // Append multi-line narration to previous txn if it looks like continuation text
+        if (transactions.length > 0 && rawDesc && !/^\d+$/.test(rawDesc)) {
+          transactions[transactions.length - 1].description = `${transactions[transactions.length - 1].description} ${rawDesc}`.trim();
+        }
+        continue;
+      }
+
+      if (!isoDate) {
+        warnings.push(`Row ${i + 1}: Could not parse transaction date "${String(rawDate || '')}".`);
+      }
+
+      transactions.push({
+        sourceRowIndex: i + 1,
+        date: isoDate,
+        rawDate: rawDate !== null && rawDate !== undefined ? String(rawDate) : '',
+        valueDate: isoValueDate,
+        description: rawDesc || 'Transaction (No Description)',
+        reference: rawRef || null,
+        debitPaise,
+        creditPaise,
+        balancePaise: balPaise,
+        direction: debitPaise > 0 && creditPaise === 0
+          ? 'debit'
+          : creditPaise > 0 && debitPaise === 0
+            ? 'credit'
+            : (amountDirectionKnown && (debitPaise > 0 || creditPaise > 0)) ? 'mixed' : 'other'
+      });
+    }
+
+    if (skippedHeaderRows > 0) {
+      warnings.push(`Filtered ${skippedHeaderRows} repeated table header row(s).`);
+    }
+
+    return {
+      transactions,
+      warnings,
+      bankName: detectedBank,
+      maskedAccount,
+      holderName,
+      openingBalancePaise,
+      statedClosingBalancePaise,
+      skippedSummaryRows,
+      skippedHeaderRows
+    };
+  }
+
+  function normalizeObjectRows(objects, contextMeta = {}) {
+    if (!Array.isArray(objects) || objects.length === 0) {
+      return normalizeMatrixToTransactions([], contextMeta);
+    }
+    const headers = Object.keys(objects[0]);
+    const matrix = [headers, ...objects.map(obj => headers.map(h => obj[h]))];
+    return normalizeMatrixToTransactions(matrix, contextMeta);
+  }
+
+  /* ==========================================================================
+     5. PDF COORDINATE TEXT RECONSTRUCTION & OCR LINE PARSER
+     ========================================================================== */
+  function parsePdfTextItemsToMatrix(pagesItems) {
+    // pagesItems: array of arrays of { str, x, y, width }
+    const allLines = [];
+    let fullText = '';
+
+    for (let pIdx = 0; pIdx < pagesItems.length; pIdx++) {
+      const items = (pagesItems[pIdx] || []).filter(it => it && String(it.str || '').trim() !== '');
+      // Group by y within 3pt tolerance (PDF y grows upwards; higher y = top of page)
+      const sorted = [...items].sort((a, b) => b.y - a.y || a.x - b.x);
+      const yGroups = [];
+
+      for (const it of sorted) {
+        let group = yGroups.find(g => Math.abs(g.y - it.y) <= 3.5);
+        if (!group) {
+          group = { y: it.y, items: [] };
+          yGroups.push(group);
+        }
+        group.items.push(it);
+      }
+
+      for (const g of yGroups) {
+        g.items.sort((a, b) => a.x - b.x);
+        const lineText = g.items.map(i => i.str.trim()).join(' ').replace(/\s+/g, ' ').trim();
+        // Skip page footer noise
+        if (/^page\s+\d+\s*(of\s*\d+)?$/i.test(lineText)) continue;
+        fullText += lineText + '\n';
+        allLines.push({ page: pIdx + 1, y: g.y, items: g.items, text: lineText });
+      }
+    }
+
+    // Find header line to determine column X boundaries
+    let headerLineIdx = -1;
+    let colAnchors = [];
+    for (let i = 0; i < Math.min(allLines.length, 60); i++) {
+      const cells = allLines[i].items.map(it => it.str.trim());
+      const map = mapHeaderColumns(cells);
+      const matchedCount = Object.keys(map).length;
+      if (matchedCount >= 3 && map.date !== undefined && (map.debit !== undefined || map.credit !== undefined || map.amount !== undefined)) {
+        headerLineIdx = i;
+        colAnchors = allLines[i].items.map((it, idx) => ({
+          idx,
+          text: it.str.trim(),
+          x: it.x,
+          rightX: it.x + (it.width || it.str.length * 4)
+        }));
+        break;
+      }
+    }
+
+    // Fallback: regex line parsing if header wasn't cleanly split into separate x items
+    if (headerLineIdx === -1) {
+      return parseUnstructuredTextLines(fullText);
+    }
+
+    // Build matrix using nearest column anchor X for each item below header
+    const matrix = [];
+    for (let i = 0; i < headerLineIdx; i++) {
+      matrix.push([allLines[i].text]);
+    }
+    matrix.push(colAnchors.map(c => c.text));
+
+    for (let i = headerLineIdx + 1; i < allLines.length; i++) {
+      const line = allLines[i];
+      // Check if this line is a repeated header
+      const lineCells = line.items.map(it => it.str.trim());
+      const repeatedCheck = mapHeaderColumns(lineCells);
+      if (repeatedCheck.date !== undefined && repeatedCheck.description !== undefined && (repeatedCheck.debit !== undefined || repeatedCheck.credit !== undefined || repeatedCheck.amount !== undefined)) {
+        continue;
+      }
+
+      const row = new Array(colAnchors.length).fill('');
+      for (const item of line.items) {
+        const itemMid = item.x + ((item.width || item.str.length * 4) / 2);
+        let bestCol = 0;
+        let bestDist = Infinity;
+        for (let c = 0; c < colAnchors.length; c++) {
+          const anchorMid = colAnchors[c].x + ((colAnchors[c].rightX - colAnchors[c].x) / 2);
+          const dist = Math.abs(itemMid - anchorMid);
+          if (dist < bestDist) {
+            bestDist = dist;
+            bestCol = c;
+          }
+        }
+        row[bestCol] = row[bestCol] ? `${row[bestCol]} ${item.str.trim()}` : item.str.trim();
+      }
+      matrix.push(row);
+    }
+
+    return { matrix, rawText: fullText };
+  }
+
+  function parseUnstructuredTextLines(text) {
+    const lines = String(text || '').split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+    const matrix = [['Date', 'Description', 'Debit', 'Credit', 'Balance']];
+    const dateStartRx = /^(\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}|\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}[\s./-][A-Za-z]{3,9}[\s./-]\d{2,4})\b\s*(.*)$/;
+    const moneyTokenRx = /(?:\(?[₹RsINR\s]*\d[\d,]*\.\d{2}\)?(?:\s*(?:Cr|Dr))?)/gi;
+
+    let currentRow = null;
+    const preHeaderLines = [];
+    let started = false;
+
+    for (const line of lines) {
+      if (/^page\s+\d+/i.test(line)) continue;
+      const dm = line.match(dateStartRx);
+      if (dm) {
+        started = true;
+        if (currentRow) matrix.push(currentRow);
+        const dateStr = dm[1];
+        let rest = dm[2] || '';
+
+        const moneyMatches = [...rest.matchAll(moneyTokenRx)];
+        let debit = '', credit = '', balance = '';
+        if (moneyMatches.length >= 2) {
+          const last = moneyMatches[moneyMatches.length - 1];
+          const prev = moneyMatches[moneyMatches.length - 2];
+          balance = last[0].trim();
+          const amtText = prev[0].trim();
+          const firstMoneyIdx = prev.index;
+          if (moneyMatches.length >= 3) {
+            const third = moneyMatches[moneyMatches.length - 3];
+            debit = third[0].trim();
+            credit = amtText;
+            rest = rest.slice(0, third.index).trim();
+          } else {
+            // Single amount + balance: infer debit/credit from Cr/Dr marker or narration
+            if (/\bCR\b/i.test(amtText) || /\b(SALARY|CREDIT|CR|DEPOSIT|REFUND|NEFT CR|IMPS CR)\b/i.test(rest)) {
+              credit = amtText;
+            } else {
+              debit = amtText;
+            }
+            rest = rest.slice(0, firstMoneyIdx).trim();
+          }
+        }
+        currentRow = [dateStr, rest, debit, credit, balance];
+      } else if (!started) {
+        preHeaderLines.push([line]);
+      } else if (currentRow) {
+        // Multi-line continuation unless it's opening/closing summary
+        if (/^(opening|closing)\s*balance/i.test(line)) {
+          matrix.push(['', line, '', '', (line.match(moneyTokenRx) || [''])[0]]);
+        } else if (!/^(date|txn|particulars|narration)/i.test(line)) {
+          currentRow[1] = `${currentRow[1]} ${line}`.trim();
+        }
+      }
+    }
+    if (currentRow) matrix.push(currentRow);
+
+    return {
+      matrix: [...preHeaderLines, ...matrix],
+      rawText: text
+    };
+  }
+
+  /* ==========================================================================
+     6. CONFIGURABLE CLASSIFICATION RULES (ACH, RETURN, ECS, SELF, REPEATED)
+     ========================================================================== */
+  const DEFAULT_RULES = {
+    achKeywords: ['ACH', 'NACH', 'ACH-DR', 'ACH-CR', 'ACH DEBIT', 'ACH CREDIT', 'NACH-DR', 'NACH-CR', 'APBS'],
+    ecsKeywords: ['ECS', 'ECH', 'ELECTRONIC CLEARING', 'ECS-DR', 'ECS-CR', 'ECS/'],
+    returnKeywords: [
+      'ACH RETURN', 'ACH RTN', 'NACH RETURN', 'NACH RTN', 'ECS RETURN', 'ECS RTN',
+      'ECH RETURN', 'ECH RTN', 'CHEQUE RETURN', 'CHQ RETURN', 'CHQ RTN', 'CHQ BOUNCE',
+      'CHEQUE BOUNCE', 'RETURN CHARGE', 'RTN CHG', 'RTN CHARGE', 'BOUNCE CHARGE',
+      'INSUFFICIENT FUNDS', 'FUNDS INSUFFICIENT', 'DISHONOUR', 'DISHONOR',
+      'MANDATE REJECT', 'I/W RETURN', 'O/W RETURN', 'CLG RETURN', 'CLEARING RETURN'
+    ],
+    returnExclusions: [
+      'REFUND', 'CASHBACK', 'AMAZON', 'FLIPKART', 'MYNTRA', 'MEESHO', 'AJIO',
+      'SWIGGY', 'ZOMATO', 'TAX RETURN', 'ITR', 'MERCHANT RETURN', 'ORDER RETURN'
+    ],
+    selfConfirmedKeywords: [
+      'SELF TRANSFER', 'TRF TO SELF', 'TRF FROM SELF', 'OWN ACCOUNT', 'OWN A/C',
+      'SAME CUSTOMER', 'SELF TRF', 'SELF-TRANSFER', 'TO SELF', 'FROM SELF'
+    ],
+    selfProbableKeywords: [
+      'SELF', 'AUTOSWEEP', 'AUTO SWEEP', 'SWEEP TRF', 'MOD TRF', 'FD BOOKING',
+      'RD INSTALMENT', 'LINKED A/C', 'INTERNAL TRF'
+    ]
+  };
+
+  function classifyCategory(desc, direction) {
+    const d = String(desc || '').toUpperCase();
+    if (d.includes('SALARY') || d.includes('PAYROLL')) return 'Salary';
+    if (d.includes('DIVIDEND') || d.includes('INTEREST CR')) return 'Investments';
+    if (d.includes('REFUND') || d.includes('CASHBACK')) return 'Other Credits';
+    if (d.includes('RENT') || d.includes('FLATS')) return 'Rent';
+    if (d.includes('EMI') || d.includes('LOAN') || d.includes('BAJAJ') || d.includes('HOME LOAN')) return 'Loan EMI';
+    if (d.includes('NETFLIX') || d.includes('SPOTIFY') || d.includes('PRIME') || d.includes('HOTSTAR') || d.includes('YOUTUBE')) return 'Subscriptions';
+    if (d.includes('GROCER') || d.includes('BLINKIT') || d.includes('ZEPTO') || d.includes('D-MART') || d.includes('INSTAMART') || d.includes('BASKET')) return 'Groceries';
+    if (d.includes('SWIGGY') || d.includes('ZOMATO') || d.includes('STARBUCKS') || d.includes('FOOD') || d.includes('DINING')) return 'Food & Dining';
+    if (d.includes('PETROL') || d.includes('SHELL') || d.includes('IOCL') || d.includes('FUEL') || d.includes('HP ')) return 'Fuel';
+    if (d.includes('ELECTRIC') || d.includes('BESCOM') || d.includes('AIRTEL') || d.includes('BILL') || d.includes('BROADBAND')) return 'Utilities';
+    if (d.includes('AMAZON') || d.includes('FLIPKART') || d.includes('MYNTRA') || d.includes('SHOPPING')) return 'Shopping';
+    if (d.includes('ZERODHA') || d.includes('MUTUAL FUND') || d.includes('SIP') || d.includes('GROWW')) return 'Investments';
+    if (d.includes('PHARMACY') || d.includes('HOSPITAL') || d.includes('HEALTH') || d.includes('APOLLO') || d.includes('1MG') || d.includes('GYM')) return 'Healthcare';
+    if (d.includes('UBER') || d.includes('OLA') || d.includes('METRO') || d.includes('FLIGHT')) return 'Transport';
+    if (d.includes('INSURANCE') || d.includes('LIC') || d.includes('HDFC ERGO')) return 'Insurance';
+    if (d.includes('ATM') || d.includes('CASH WITHDRAWAL')) return 'ATM Withdrawals';
+    if (d.includes('CHARGES') || d.includes('FEE') || d.includes('CHG')) return 'Bank Charges';
+    return direction === 'credit' ? 'Other Credits' : 'Other Expenses';
+  }
+
+  function matchesKeywordBoundary(upperText, keyword) {
+    const escaped = keyword.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    // Word-ish boundary for short tokens like ACH, ECS, ECH, SELF
+    const rx = keyword.length <= 4 ? new RegExp(`(?:^|[^A-Z0-9])${escaped}(?:$|[^A-Z0-9])`) : new RegExp(escaped);
+    return rx.test(upperText);
+  }
+
+  function detectReturnTransaction(txn, rules = DEFAULT_RULES) {
+    const d = String(txn.description || '').toUpperCase();
+    const hasExplicitReturnKeyword = rules.returnKeywords.some(k => d.includes(k));
+    const hasExclusion = rules.returnExclusions.some(ex => d.includes(ex));
+
+    // Avoid classifying merchant refunds (e.g. "REFUND/AMAZON PAY RETURN CREDIT") as bank bounce returns
+    if (!hasExplicitReturnKeyword) {
+      if (d.includes('RETURN') && !hasExclusion) {
+        // Only classify bare "RETURN" when accompanied by banking instrument terms
+        if (/\b(CHQ|CHEQUE|ACH|NACH|ECS|ECH|CLG|CLEARING|MANDATE|BOUNCE|REJECT)\b/.test(d)) {
+          return classifyReturnType(d);
+        }
+      }
+      return null;
+    }
+
+    if (hasExclusion && !/\b(BOUNCE|INSUFFICIENT|DISHONOUR|DISHONOR|RTN CHG|RETURN CHARGE)\b/.test(d)) {
+      return null;
+    }
+
+    return classifyReturnType(d);
+  }
+
+  function classifyReturnType(upperDesc) {
+    if (upperDesc.includes('ACH') || upperDesc.includes('NACH')) return 'ACH / NACH Return';
+    if (upperDesc.includes('ECS') || upperDesc.includes('ECH')) return 'ECS / ECH Return';
+    if (upperDesc.includes('CHEQUE') || upperDesc.includes('CHQ') || upperDesc.includes('CLG') || upperDesc.includes('I/W') || upperDesc.includes('O/W')) return 'Cheque Return';
+    if (upperDesc.includes('CHG') || upperDesc.includes('CHARGE') || upperDesc.includes('FEE')) return 'Return Charges';
+    return 'Bank Return';
+  }
+
+  function normalizeNarrationForRepeat(desc) {
+    return String(desc || '')
+      .toUpperCase()
+      .replace(/\b(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|SEPT|OCT|NOV|DEC)[A-Z]*\b/g, '')
+      .replace(/\b20\d{2}\b/g, '')
+      .replace(/[\/\-_#]+/g, ' ')
+      .replace(/\b\d{4,}\b/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  /* ==========================================================================
+     7. CENTRAL CALCULATION ENGINE
+     ========================================================================== */
+  function analyzeTransactions(rawInput, options = {}) {
+    const rules = Object.assign({}, DEFAULT_RULES, options.rules || {});
+    let normalized;
+
+    if (Array.isArray(rawInput)) {
+      // Check if array of normalized objects or raw CSV objects
+      if (rawInput.length > 0 && typeof rawInput[0].debitPaise === 'number') {
+        normalized = {
+          transactions: rawInput,
+          warnings: options.warnings || [],
+          bankName: options.bankName || 'Indian Bank Statement',
+          maskedAccount: options.maskedAccount || null,
+          holderName: options.holderName || null,
+          openingBalancePaise: options.openingBalancePaise ?? null,
+          statedClosingBalancePaise: options.statedClosingBalancePaise ?? null
+        };
+      } else {
+        normalized = normalizeObjectRows(rawInput, options);
+      }
+    } else if (rawInput && Array.isArray(rawInput.transactions)) {
+      normalized = rawInput;
+    } else {
+      throw new Error('Invalid statement input passed to calculation engine.');
+    }
+
+    const warnings = [...(normalized.warnings || [])];
+    const txns = normalized.transactions.map((t, idx) => ({
+      ...t,
+      originalIndex: idx,
+      category: t.category || classifyCategory(t.description, t.direction)
+    }));
+
+    // Detect duplicate rows (identical date + normalized desc + debit + credit + balance)
+    const seenKeys = new Map();
+    const duplicateRows = [];
+    const deduped = [];
+    for (const t of txns) {
+      const key = `${t.date || ''}|${String(t.description || '').trim()}|${t.debitPaise}|${t.creditPaise}|${t.balancePaise ?? ''}`;
+      if (seenKeys.has(key) && t.date && (t.debitPaise > 0 || t.creditPaise > 0)) {
+        duplicateRows.push({ row: t.sourceRowIndex || t.originalIndex + 1, date: t.date, description: t.description });
+        if (options.deduplicateExact !== false) {
+          continue;
+        }
+      }
+      seenKeys.set(key, true);
+      deduped.push(t);
+    }
+    if (duplicateRows.length > 0) {
+      warnings.push(`Detected ${duplicateRows.length} exact duplicate row(s) (excluded from totals to prevent double-counting).`);
+    }
+
+    // Sort chronologically (stably preserving original order within same date)
+    // Note: If source statement was reverse-chronological (newest first), flip intra-day order so earlier txns precede later ones!
+    const validDated = deduped.filter(t => t.date);
+    let isReverseChrono = false;
+    if (validDated.length >= 2) {
+      let descSteps = 0, ascSteps = 0;
+      for (let i = 1; i < validDated.length; i++) {
+        if (validDated[i].date < validDated[i - 1].date) descSteps++;
+        else if (validDated[i].date > validDated[i - 1].date) ascSteps++;
+      }
+      isReverseChrono = descSteps > ascSteps;
+    }
+
+    const chronoTxns = [...deduped].sort((a, b) => {
+      if (a.date && b.date) {
+        if (a.date < b.date) return -1;
+        if (a.date > b.date) return 1;
+      } else if (a.date && !b.date) return -1;
+      else if (!a.date && b.date) return 1;
+      return isReverseChrono ? b.originalIndex - a.originalIndex : a.originalIndex - b.originalIndex;
+    });
+
+    // Core counters & aggregators (in exact integer paise)
+    let totalCreditPaise = 0;
+    let totalDebitPaise = 0;
+    let creditCount = 0;
+    let debitCount = 0;
+    let otherCount = 0;
+
+    let minBalance = null; // { paise, date, description }
+    let maxBalance = null; // { paise, date, description }
+
+    const monthlyMap = new Map();
+    const categoryTotalsPaise = {};
+
+    // A. ACH
+    const achTxns = [];
+    let achDebitPaise = 0;
+    let achCreditPaise = 0;
+    const achReturnTxns = [];
+
+    // B. Return Analysis
+    const returnTxns = [];
+    let returnTotalPaise = 0;
+
+    // D. ECH / ECS
+    const ecsTxns = [];
+    let ecsDebitPaise = 0;
+    let ecsCreditPaise = 0;
+
+    // E. Self Transactions
+    const selfConfirmed = [];
+    const selfProbable = [];
+    const holderTokens = (normalized.holderName || '')
+      .toUpperCase()
+      .split(/\s+/)
+      .filter(w => w.length >= 3 && !['MR', 'MRS', 'MS', 'SHRI', 'SMT', 'PVT', 'LTD'].includes(w));
+
+    // Step-by-step balance continuity check
+    const continuityMismatches = [];
+    let prevBal = normalized.openingBalancePaise;
+
+    for (let i = 0; i < chronoTxns.length; i++) {
+      const t = chronoTxns[i];
+      const upperDesc = String(t.description || '').toUpperCase();
+
+      if (t.creditPaise > 0) {
+        totalCreditPaise += t.creditPaise;
+        creditCount++;
+      }
+      if (t.debitPaise > 0) {
+        totalDebitPaise += t.debitPaise;
+        debitCount++;
+        categoryTotalsPaise[t.category] = (categoryTotalsPaise[t.category] || 0) + t.debitPaise;
+      }
+      if (t.debitPaise === 0 && t.creditPaise === 0) {
+        otherCount++;
+      }
+
+      // Balance Min/Max & Continuity
+      if (t.balancePaise !== null) {
+        if (!minBalance || t.balancePaise < minBalance.paise) {
+          minBalance = { paise: t.balancePaise, date: t.date, description: t.description };
+        }
+        if (!maxBalance || t.balancePaise > maxBalance.paise) {
+          maxBalance = { paise: t.balancePaise, date: t.date, description: t.description };
+        }
+        if (prevBal !== null && (t.creditPaise > 0 || t.debitPaise > 0)) {
+          const expectedStep = prevBal + t.creditPaise - t.debitPaise;
+          if (expectedStep !== t.balancePaise) {
+            continuityMismatches.push({
+              date: t.date,
+              description: t.description,
+              expectedPaise: expectedStep,
+              actualPaise: t.balancePaise,
+              diffPaise: expectedStep - t.balancePaise
+            });
+          }
+        }
+        prevBal = t.balancePaise;
+      }
+
+      // Monthly Aggregation
+      if (t.date) {
+        const monthKey = t.date.slice(0, 7);
+        if (!monthlyMap.has(monthKey)) {
+          monthlyMap.set(monthKey, {
+            month: monthKey,
+            creditPaise: 0,
+            debitPaise: 0,
+            creditCount: 0,
+            debitCount: 0,
+            txnCount: 0,
+            closingBalancePaise: null
+          });
+        }
+        const m = monthlyMap.get(monthKey);
+        m.creditPaise += t.creditPaise;
+        m.debitPaise += t.debitPaise;
+        if (t.creditPaise > 0) m.creditCount++;
+        if (t.debitPaise > 0) m.debitCount++;
+        m.txnCount++;
+        if (t.balancePaise !== null) m.closingBalancePaise = t.balancePaise;
+      }
+
+      // B. Return Detection
+      const returnType = detectReturnTransaction(t, rules);
+      if (returnType) {
+        const amt = t.debitPaise > 0 ? t.debitPaise : t.creditPaise;
+        returnTotalPaise += amt;
+        returnTxns.push({ ...t, returnType, amountPaise: amt });
+      }
+
+      // A. ACH / NACH Detection
+      if (rules.achKeywords.some(k => matchesKeywordBoundary(upperDesc, k))) {
+        achDebitPaise += t.debitPaise;
+        achCreditPaise += t.creditPaise;
+        achTxns.push(t);
+        if (returnType && returnType.includes('ACH')) {
+          achReturnTxns.push({ ...t, returnType });
+        }
+      }
+
+      // D. ECH / ECS Detection
+      if (rules.ecsKeywords.some(k => matchesKeywordBoundary(upperDesc, k))) {
+        ecsDebitPaise += t.debitPaise;
+        ecsCreditPaise += t.creditPaise;
+        ecsTxns.push(t);
+      }
+
+      // E. Self Transaction Detection
+      if (rules.selfConfirmedKeywords.some(k => upperDesc.includes(k))) {
+        selfConfirmed.push({ ...t, matchConfidence: 'confirmed', reason: 'Explicit self-transfer narration' });
+      } else if (holderTokens.length >= 2 && holderTokens.every(tok => upperDesc.includes(tok)) && /\b(NEFT|IMPS|RTGS|UPI|TRF|TRANSFER|TPT)\b/.test(upperDesc)) {
+        selfConfirmed.push({ ...t, matchConfidence: 'confirmed', reason: `Matches account holder name (${normalized.holderName})` });
+      } else if (rules.selfProbableKeywords.some(k => matchesKeywordBoundary(upperDesc, k))) {
+        selfProbable.push({ ...t, matchConfidence: 'probable', reason: 'Own-account / sweep / linked transfer keyword' });
+      }
+    }
+
+    // F. Repeated Transaction Analysis (group by normalized description + similar/exact amount)
+    const repeatBuckets = new Map();
+    for (const t of chronoTxns) {
+      const amtPaise = t.debitPaise > 0 ? t.debitPaise : t.creditPaise;
+      if (amtPaise === 0) continue;
+      const normDesc = normalizeNarrationForRepeat(t.description);
+      if (!normDesc || normDesc.length < 3) continue;
+      // Bucket by normalized description + direction + rounded 1% amount key (or exact for small sums)
+      const bucketKey = `${t.debitPaise > 0 ? 'DR' : 'CR'}|${normDesc}`;
+      if (!repeatBuckets.has(bucketKey)) repeatBuckets.set(bucketKey, []);
+      repeatBuckets.get(bucketKey).push(t);
+    }
+
+    const repeatedGroups = [];
+    for (const [, group] of repeatBuckets.entries()) {
+      if (group.length < 2) continue;
+      // Split into sub-clusters where amounts are within 5% or exact
+      const clusters = [];
+      for (const t of group) {
+        const amt = t.debitPaise > 0 ? t.debitPaise : t.creditPaise;
+        let placed = false;
+        for (const cl of clusters) {
+          const refAmt = cl[0].debitPaise > 0 ? cl[0].debitPaise : cl[0].creditPaise;
+          if (refAmt === amt || Math.abs(amt - refAmt) <= Math.max(500, refAmt * 0.05)) {
+            cl.push(t);
+            placed = true;
+            break;
+          }
+        }
+        if (!placed) clusters.push([t]);
+      }
+
+      for (const cl of clusters) {
+        if (cl.length < 2) continue;
+        const totalPaise = cl.reduce((acc, x) => acc + (x.debitPaise > 0 ? x.debitPaise : x.creditPaise), 0);
+        const dates = cl.map(x => x.date).filter(Boolean);
+        const uniqueMonths = new Set(dates.map(d => d.slice(0, 7)));
+        const frequency = uniqueMonths.size >= 2 && uniqueMonths.size === cl.length
+          ? 'Monthly'
+          : uniqueMonths.size >= 2
+            ? 'Recurring'
+            : 'Frequent';
+        repeatedGroups.push({
+          groupLabel: cl[0].description,
+          category: cl[0].category,
+          direction: cl[0].debitPaise > 0 ? 'debit' : 'credit',
+          count: cl.length,
+          totalPaise,
+          avgAmountPaise: Math.round(totalPaise / cl.length),
+          frequency,
+          dates
+        });
+      }
+    }
+    repeatedGroups.sort((a, b) => b.totalPaise - a.totalPaise);
+
+    // L. ABB — Average Bank Balance (Daily Closing Balance Carry-Forward Method)
+    const abb = computeABB(chronoTxns, {
+      openingBalancePaise: normalized.openingBalancePaise,
+      periodStart: options.periodStart || null,
+      periodEnd: options.periodEnd || null
+    });
+
+    // Reconciliation
+    const openingSource = normalized.openingBalancePaise !== null
+      ? 'statement_header'
+      : (chronoTxns.length > 0 && chronoTxns[0].balancePaise !== null ? 'derived_from_first_txn' : 'unavailable');
+    const openingBalancePaise = normalized.openingBalancePaise !== null
+      ? normalized.openingBalancePaise
+      : (chronoTxns.length > 0 && chronoTxns[0].balancePaise !== null
+        ? chronoTxns[0].balancePaise - chronoTxns[0].creditPaise + chronoTxns[0].debitPaise
+        : null);
+
+    const lastBalTxn = [...chronoTxns].reverse().find(t => t.balancePaise !== null);
+    const closingSource = normalized.statedClosingBalancePaise !== null
+      ? 'statement_footer'
+      : (lastBalTxn ? 'last_transaction_balance' : 'unavailable');
+    const statementClosingPaise = normalized.statedClosingBalancePaise !== null
+      ? normalized.statedClosingBalancePaise
+      : (lastBalTxn ? lastBalTxn.balancePaise : null);
+
+    const expectedClosingPaise = openingBalancePaise !== null
+      ? openingBalancePaise + totalCreditPaise - totalDebitPaise
+      : null;
+
+    let reconciliationDiffPaise = null;
+    let reconciliationStatus = 'unavailable';
+    if (expectedClosingPaise !== null && statementClosingPaise !== null) {
+      reconciliationDiffPaise = expectedClosingPaise - statementClosingPaise;
+      reconciliationStatus = reconciliationDiffPaise === 0 ? 'matched' : 'mismatch';
+    }
+
+    // Monthly & Cash Flow Stability Summary
+    const sortedMonths = Array.from(monthlyMap.values()).sort((a, b) => a.month.localeCompare(b.month));
+    const monthlySummary = sortedMonths.map(m => {
+      const netPaise = m.creditPaise - m.debitPaise;
+      const dt = new Date(`${m.month}-01T00:00:00Z`);
+      return {
+        month: m.month,
+        label: dt.toLocaleString('en-IN', { month: 'short', year: 'numeric', timeZone: 'UTC' }),
+        creditPaise: m.creditPaise,
+        debitPaise: m.debitPaise,
+        netPaise,
+        creditCount: m.creditCount,
+        debitCount: m.debitCount,
+        txnCount: m.txnCount,
+        closingBalancePaise: m.closingBalancePaise,
+        status: netPaise > 0 ? 'Surplus' : netPaise < 0 ? 'Deficit' : 'Balanced'
+      };
+    });
+
+    const cashFlowStability = computeCashFlowStability(monthlySummary, openingBalancePaise, statementClosingPaise);
+
+    const periodStart = abb.periodStart || (validDated.length ? chronoTxns.find(t => t.date)?.date : null);
+    const periodEnd = abb.periodEnd || (validDated.length ? [...chronoTxns].reverse().find(t => t.date)?.date : null);
+
+    return {
+      metadata: {
+        bankName: normalized.bankName || 'Indian Bank Statement',
+        maskedAccount: normalized.maskedAccount || null,
+        holderName: normalized.holderName || null,
+        periodStart,
+        periodEnd,
+        totalTransactions: chronoTxns.length,
+        duplicatesRemoved: duplicateRows.length,
+        duplicateRows,
+        warnings,
+        continuityMismatches
+      },
+      transactions: chronoTxns,
+      summary: {
+        totalCreditPaise,
+        totalDebitPaise,
+        netCashFlowPaise: totalCreditPaise - totalDebitPaise,
+        totalTransactions: chronoTxns.length,
+        creditCount,
+        debitCount,
+        otherCount,
+        minBalance,
+        maxBalance,
+        abb,
+        categoryTotalsPaise
+      },
+      achAnalysis: {
+        count: achTxns.length,
+        debitPaise: achDebitPaise,
+        creditPaise: achCreditPaise,
+        returnCount: achReturnTxns.length,
+        transactions: achTxns,
+        returns: achReturnTxns
+      },
+      returnAnalysis: {
+        count: returnTxns.length,
+        totalAmountPaise: returnTotalPaise,
+        transactions: returnTxns
+      },
+      debitAnalysis: {
+        totalPaise: totalDebitPaise,
+        count: debitCount,
+        monthly: monthlySummary.map(m => ({ month: m.month, label: m.label, debitPaise: m.debitPaise, count: m.debitCount })),
+        transactions: chronoTxns.filter(t => t.debitPaise > 0)
+      },
+      creditAnalysis: {
+        totalPaise: totalCreditPaise,
+        count: creditCount,
+        monthly: monthlySummary.map(m => ({ month: m.month, label: m.label, creditPaise: m.creditPaise, count: m.creditCount })),
+        transactions: chronoTxns.filter(t => t.creditPaise > 0)
+      },
+      ecsAnalysis: {
+        count: ecsTxns.length,
+        debitPaise: ecsDebitPaise,
+        creditPaise: ecsCreditPaise,
+        transactions: ecsTxns
+      },
+      selfTransactionAnalysis: {
+        confirmedCount: selfConfirmed.length,
+        probableCount: selfProbable.length,
+        confirmed: selfConfirmed,
+        probable: selfProbable
+      },
+      repeatedTransactionAnalysis: {
+        groupCount: repeatedGroups.length,
+        totalRepeatedTransactions: repeatedGroups.reduce((a, g) => a + g.count, 0),
+        totalRepeatedAmountPaise: repeatedGroups.reduce((a, g) => a + g.totalPaise, 0),
+        groups: repeatedGroups
+      },
+      reconciliation: {
+        openingBalancePaise,
+        openingSource,
+        totalCreditPaise,
+        totalDebitPaise,
+        expectedClosingPaise,
+        statementClosingPaise,
+        closingSource,
+        differencePaise: reconciliationDiffPaise,
+        status: reconciliationStatus
+      },
+      monthlySummary,
+      cashFlowStability
+    };
+  }
+
+  function computeABB(chronoTxns, opts = {}) {
+    const datedWithBal = chronoTxns.filter(t => t.date && t.balancePaise !== null);
+    if (datedWithBal.length > 0) {
+      const startIso = opts.periodStart && opts.periodStart <= datedWithBal[0].date
+        ? opts.periodStart
+        : datedWithBal[0].date;
+      const lastDate = datedWithBal[datedWithBal.length - 1].date;
+      const endIso = opts.periodEnd && opts.periodEnd >= lastDate
+        ? opts.periodEnd
+        : lastDate;
+
+      // Map each date to its last closing balance on that day
+      const eodMap = new Map();
+      for (const t of datedWithBal) {
+        eodMap.set(t.date, t.balancePaise);
+      }
+
+      // Determine starting balance prior to startIso (if openingBalance available or first txn's prior balance)
+      let runningBal = opts.openingBalancePaise !== null && opts.openingBalancePaise !== undefined
+        ? opts.openingBalancePaise
+        : (startIso < datedWithBal[0].date
+          ? datedWithBal[0].balancePaise - datedWithBal[0].creditPaise + datedWithBal[0].debitPaise
+          : eodMap.get(startIso));
+
+      const startMs = Date.parse(`${startIso}T00:00:00Z`);
+      const endMs = Date.parse(`${endIso}T00:00:00Z`);
+      const dayMs = 86400000;
+      const totalDays = Math.round((endMs - startMs) / dayMs) + 1;
+
+      if (totalDays > 0 && totalDays <= 3660) {
+        let sumPaise = 0;
+        for (let cur = startMs; cur <= endMs; cur += dayMs) {
+          const dIso = new Date(cur).toISOString().slice(0, 10);
+          if (eodMap.has(dIso)) {
+            runningBal = eodMap.get(dIso);
+          }
+          sumPaise += runningBal;
+        }
+        return {
+          abbPaise: Math.round(sumPaise / totalDays),
+          dayCount: totalDays,
+          periodStart: startIso,
+          periodEnd: endIso,
+          method: 'daily_closing_balance',
+          methodLabel: 'Daily Closing Balance (Carry-Forward Method)'
+        };
+      }
+    }
+
+    // Fallback: transaction-level balance mean when dates are incomplete
+    const withBal = chronoTxns.filter(t => t.balancePaise !== null);
+    if (withBal.length > 0) {
+      const sum = withBal.reduce((a, t) => a + t.balancePaise, 0);
+      return {
+        abbPaise: Math.round(sum / withBal.length),
+        dayCount: withBal.length,
+        periodStart: null,
+        periodEnd: null,
+        method: 'transaction_level_balance',
+        methodLabel: 'Transaction-Level Balance Mean (Fallback — calendar dates unavailable)'
+      };
+    }
+
+    return {
+      abbPaise: null,
+      dayCount: 0,
+      periodStart: null,
+      periodEnd: null,
+      method: 'unavailable',
+      methodLabel: 'Balance column unavailable in statement'
+    };
+  }
+
+  function computeCoeffVariation(values) {
+    if (!values.length) return { cv: null, label: 'Insufficient Data' };
+    const mean = values.reduce((a, b) => a + b, 0) / values.length;
+    if (mean <= 0) return { cv: null, label: 'No Credits Observed' };
+    const variance = values.reduce((acc, v) => acc + Math.pow(v - mean, 2), 0) / values.length;
+    const std = Math.sqrt(variance);
+    const cv = std / mean;
+    if (cv <= 0.25) return { cv: Number(cv.toFixed(2)), label: 'High Consistency (Low Variance)' };
+    if (cv <= 0.60) return { cv: Number(cv.toFixed(2)), label: 'Moderate Consistency' };
+    return { cv: Number(cv.toFixed(2)), label: 'Variable Monthly Pattern' };
+  }
+
+  function computeCashFlowStability(monthlySummary, openingBalancePaise, closingBalancePaise) {
+    const count = monthlySummary.length;
+    if (count === 0) {
+      return {
+        monthCount: 0,
+        avgMonthlyCreditPaise: 0,
+        avgMonthlyDebitPaise: 0,
+        avgMonthlyNetPaise: 0,
+        creditConsistency: 'Insufficient Data',
+        debitConsistency: 'Insufficient Data',
+        balanceTrend: 'Unavailable',
+        surplusMonths: 0,
+        deficitMonths: 0,
+        note: 'Cash flow metrics require dated transactions across one or more months.'
+      };
+    }
+
+    const totalC = monthlySummary.reduce((a, m) => a + m.creditPaise, 0);
+    const totalD = monthlySummary.reduce((a, m) => a + m.debitPaise, 0);
+    const avgC = Math.round(totalC / count);
+    const avgD = Math.round(totalD / count);
+    const avgNet = Math.round((totalC - totalD) / count);
+
+    const creditCV = computeCoeffVariation(monthlySummary.map(m => m.creditPaise));
+    const debitCV = computeCoeffVariation(monthlySummary.map(m => m.debitPaise));
+
+    let balanceTrend = 'Flat / Neutral';
+    if (openingBalancePaise !== null && closingBalancePaise !== null) {
+      const diff = closingBalancePaise - openingBalancePaise;
+      if (diff > Math.max(10000, Math.abs(openingBalancePaise) * 0.05)) balanceTrend = 'Upward Trend';
+      else if (diff < -Math.max(10000, Math.abs(openingBalancePaise) * 0.05)) balanceTrend = 'Downward Trend';
+    }
+
+    return {
+      monthCount: count,
+      avgMonthlyCreditPaise: avgC,
+      avgMonthlyDebitPaise: avgD,
+      avgMonthlyNetPaise: avgNet,
+      creditConsistency: creditCV.label,
+      creditCvValue: creditCV.cv,
+      debitConsistency: debitCV.label,
+      debitCvValue: debitCV.cv,
+      balanceTrend,
+      surplusMonths: monthlySummary.filter(m => m.status === 'Surplus').length,
+      deficitMonths: monthlySummary.filter(m => m.status === 'Deficit').length,
+      note: 'Transparent summary based strictly on observed transactions in the uploaded period. A single statement should not alone classify overall financial stability.'
+    };
+  }
+
+  return {
+    DEFAULT_RULES,
+    parseAmountToPaise,
+    parseBalanceWithDrCr,
+    paiseToRupees,
+    formatINR,
+    parseDateToISO,
+    detectPreferMDY,
+    detectBankName,
+    extractMaskedAccount,
+    extractAccountHolderName,
+    extractHeaderBalances,
+    mapHeaderColumns,
+    findHeaderRowIndex,
+    normalizeMatrixToTransactions,
+    normalizeObjectRows,
+    parsePdfTextItemsToMatrix,
+    parseUnstructuredTextLines,
+    detectReturnTransaction,
+    analyzeTransactions
+  };
+});

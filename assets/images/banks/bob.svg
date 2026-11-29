@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 220 48" role="img" aria-label="Bank of Baroda">
+  <rect x="10" y="12" width="28" height="6" rx="2" fill="#F15A29"/><rect x="10" y="21" width="21" height="6" rx="2" fill="#1E293B"/><rect x="10" y="30" width="14" height="6" rx="2" fill="#F15A29"/>
+  <text x="48" y="22" font-family="Inter, Segoe UI, Arial, sans-serif" font-size="13" font-weight="800" fill="#0F172A">Bank of Baroda</text>
+  <text x="48" y="35" font-family="Inter, Segoe UI, Arial, sans-serif" font-size="8.5" font-weight="700" letter-spacing="0.6" fill="#64748B">BOB • INDIA</text>
+</svg>

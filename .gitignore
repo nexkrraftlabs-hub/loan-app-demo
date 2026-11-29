@@ -2,4 +2,11 @@
 Thumbs.db
 node_modules/
 *.log
+.env
+.env.*
+supabase/.temp/
+coverage/
+playwright-report/
+test-results/
+
 

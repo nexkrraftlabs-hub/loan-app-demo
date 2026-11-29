@@ -1,0 +1,198 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import vm from 'node:vm';
+
+const sandbox = { window: {}, globalThis: {} };
+sandbox.globalThis = sandbox;
+vm.runInNewContext(fs.readFileSync(new URL('../assets/js/statement-engine.js', import.meta.url), 'utf8'), sandbox);
+const engine = sandbox.SRSStatementEngine;
+
+const {
+  parseAmountToPaise,
+  parseBalanceWithDrCr,
+  paiseToRupees,
+  formatINR,
+  parseDateToISO,
+  normalizeMatrixToTransactions,
+  parsePdfTextItemsToMatrix,
+  detectReturnTransaction,
+  analyzeTransactions
+} = engine;
+
+test('decimal-safe integer paise parsing avoids IEEE-754 drift and handles Indian formats', () => {
+  assert.equal(parseAmountToPaise('0.10') + parseAmountToPaise('0.20'), 30);
+  assert.equal(paiseToRupees(parseAmountToPaise('1,23,456.78')), 123456.78);
+  assert.equal(parseAmountToPaise('₹ 12,50,000.50'), 125000050);
+  assert.equal(parseAmountToPaise('(4,500.25)'), -450025);
+  assert.equal(parseAmountToPaise('1500.00-'), -150000);
+  assert.equal(parseBalanceWithDrCr('8,250.00 Dr'), -825000);
+  assert.equal(parseBalanceWithDrCr('8,250.00 Cr'), 825000);
+  assert.equal(parseAmountToPaise('—'), null);
+  assert.equal(formatINR(-825050), '-₹ 8,250.50');
+});
+
+test('Indian date normalization handles DD/MM/YYYY, DD-MMM-YYYY, YYYY-MM-DD, and Excel serials', () => {
+  assert.equal(parseDateToISO('05/01/2026'), '2026-01-05');
+  assert.equal(parseDateToISO('25-03-2026'), '2026-03-25');
+  assert.equal(parseDateToISO('07-Feb-2026'), '2026-02-07');
+  assert.equal(parseDateToISO('2026-03-19'), '2026-03-19');
+  assert.equal(parseDateToISO(46023), '2026-01-01');
+});
+
+test('ABB Daily Closing Balance carry-forward calculation is exact (not naive transaction mean)', () => {
+  const matrix = [
+    ['Date', 'Description', 'Debit', 'Credit', 'Balance'],
+    ['01/01/2026', 'Opening Balance', '', '', '10,000.00'],
+    ['01/01/2026', 'UPI/GROCERY', '2,000.00', '', '8,000.00'],
+    // Days 02 and 03 have no transactions -> carried forward at 8,000.00 each
+    ['04/01/2026', 'NEFT CR CLIENT', '', '4,000.00', '12,000.00']
+  ];
+  const normalized = normalizeMatrixToTransactions(matrix);
+  const report = analyzeTransactions(normalized);
+
+  // (8000 + 8000 + 8000 + 12000) / 4 = 9000.00
+  assert.equal(report.summary.abb.method, 'daily_closing_balance');
+  assert.equal(report.summary.abb.dayCount, 4);
+  assert.equal(paiseToRupees(report.summary.abb.abbPaise), 9000);
+  assert.equal(paiseToRupees(report.summary.minBalance.paise), 8000);
+  assert.equal(paiseToRupees(report.summary.maxBalance.paise), 12000);
+  assert.equal(report.reconciliation.status, 'matched');
+  assert.equal(report.reconciliation.differencePaise, 0);
+});
+
+test('Multi-bank header detection skips bank banner rows, repeated headers, summary rows, and handles reverse chronology', () => {
+  const iciciMatrix = [
+    ['ICICI BANK LIMITED', '', '', '', '', ''],
+    ['Account Holder: RAJESH KUMAR', '', 'Account No: 000401554321', '', '', ''],
+    ['Statement Summary', '', '', '', '', ''],
+    ['Txn Date', 'Value Date', 'Transaction Particulars', 'Chq/Ref No', 'Amount', 'Dr/Cr', 'Available Balance'],
+    // Reverse chronological order (newest first)
+    ['10-Feb-2026', '10-Feb-2026', 'ACH RETURN NACH REJECT CHARGES', 'RTN991', '590.00', 'DR', '1,15,410.00'],
+    ['05-Feb-2026', '05-Feb-2026', 'REFUND/AMAZON PAY RETURN CREDIT', 'AMZ882', '1,000.00', 'CR', '1,16,000.00'],
+    // Repeated header mid-export
+    ['Txn Date', 'Value Date', 'Transaction Particulars', 'Chq/Ref No', 'Amount', 'Dr/Cr', 'Available Balance'],
+    ['02-Feb-2026', '02-Feb-2026', 'ECS/HDFC MUTUAL FUND SIP', 'ECS441', '5,000.00', 'DR', '1,15,000.00'],
+    ['01-Feb-2026', '01-Feb-2026', 'NEFT CR SALARY INFOSYS', 'SAL001', '1,20,000.00', 'CR', '1,20,000.00'],
+    ['01-Feb-2026', '01-Feb-2026', 'Opening Balance', '', '', '', '0.00']
+  ];
+
+  const normalized = normalizeMatrixToTransactions(iciciMatrix, { fileName: 'icici_feb.xlsx' });
+  assert.equal(normalized.bankName, 'ICICI Bank');
+  assert.equal(normalized.maskedAccount, 'XXXX-XXXX-4321');
+  assert.equal(normalized.holderName, 'RAJESH KUMAR');
+
+  const report = analyzeTransactions(normalized);
+  assert.equal(report.summary.totalTransactions, 4);
+  assert.equal(report.summary.creditCount, 2);
+  assert.equal(report.summary.debitCount, 2);
+  assert.equal(paiseToRupees(report.summary.totalCreditPaise), 121000);
+  assert.equal(paiseToRupees(report.summary.totalDebitPaise), 5590);
+
+  // Return detection: MUST include ACH RETURN NACH REJECT CHARGES, MUST exclude AMAZON PAY RETURN CREDIT!
+  assert.equal(report.returnAnalysis.count, 1);
+  assert.equal(paiseToRupees(report.returnAnalysis.totalAmountPaise), 590);
+  assert.equal(report.returnAnalysis.transactions[0].returnType, 'ACH / NACH Return');
+
+  // ACH & ECS counts
+  assert.equal(report.achAnalysis.count, 1);
+  assert.equal(report.achAnalysis.returnCount, 1);
+  assert.equal(report.ecsAnalysis.count, 1);
+  assert.equal(paiseToRupees(report.ecsAnalysis.debitPaise), 5000);
+
+  // Reconciliation: 0 + 121000 - 5590 = 115410
+  assert.equal(report.reconciliation.status, 'matched');
+  assert.equal(paiseToRupees(report.reconciliation.expectedClosingPaise), 115410);
+});
+
+test('Self-transfers distinguish confirmed vs probable, and negative balances work accurately', () => {
+  const rows = [
+    { Date: '2026-01-01', Description: 'SELF TRANSFER TO HDFC OWN ACCOUNT', Debit: '10,000.00', Credit: '', Balance: '-2,500.00' },
+    { Date: '2026-01-05', Description: 'AUTOSWEEP MOD TRF', Debit: '5,000.00', Credit: '', Balance: '5,000.00' },
+    { Date: '2026-01-10', Description: 'UPI/NEFT RAJESH KUMAR', Debit: '', Credit: '15,000.00', Balance: '20,000.00' }
+  ];
+  const report = analyzeTransactions(rows, { holderName: 'RAJESH KUMAR', openingBalancePaise: 750000 });
+  assert.equal(report.selfTransactionAnalysis.confirmedCount, 2); // explicit SELF TRANSFER + holder name NEFT match
+  assert.equal(report.selfTransactionAnalysis.probableCount, 1);  // AUTOSWEEP MOD TRF
+  assert.equal(paiseToRupees(report.summary.minBalance.paise), -2500);
+});
+
+test('Repeated transactions group monthly EMIs & Rent without flagging false returns', () => {
+  const rows = [
+    { Date: '2026-01-03', Narration: 'ACH/HDFC HOME LOAN EMI/HL9921', Debit: '18500', Credit: '0', Balance: '100000' },
+    { Date: '2026-02-03', Narration: 'ACH/HDFC HOME LOAN EMI/HL9921', Debit: '18500', Credit: '0', Balance: '81500' },
+    { Date: '2026-03-03', Narration: 'ACH/HDFC HOME LOAN EMI/HL9921', Debit: '18500', Credit: '0', Balance: '63000' },
+    { Date: '2026-01-05', Narration: 'UPI/RENT JAN/KUMAR', Debit: '20000', Credit: '0', Balance: '80000' },
+    { Date: '2026-02-05', Narration: 'UPI/RENT FEB/KUMAR', Debit: '20000', Credit: '0', Balance: '60000' }
+  ];
+  const report = analyzeTransactions(rows);
+  assert.equal(report.repeatedTransactionAnalysis.groupCount, 2);
+  assert.equal(report.repeatedTransactionAnalysis.groups[0].frequency, 'Monthly');
+});
+
+test('Reconciliation reports mismatch cleanly without altering transaction amounts', () => {
+  const rows = [
+    { Date: '2026-03-01', Description: 'Salary Credit', Debit: '', Credit: '50,000.00', Balance: '60,000.00' },
+    { Date: '2026-03-02', Description: 'Utility Bill', Debit: '5,000.00', Credit: '', Balance: '54,000.00' } // off by 1000!
+  ];
+  const report = analyzeTransactions(rows, { openingBalancePaise: 1000000, statedClosingBalancePaise: 5400000 });
+  assert.equal(report.reconciliation.status, 'mismatch');
+  assert.equal(paiseToRupees(report.reconciliation.expectedClosingPaise), 55000);
+  assert.equal(paiseToRupees(report.reconciliation.statementClosingPaise), 54000);
+  assert.equal(paiseToRupees(report.reconciliation.differencePaise), 1000);
+  assert.equal(report.metadata.continuityMismatches.length, 1);
+});
+
+test('Duplicate rows across multi-page PDF exports are detected and excluded', () => {
+  const pagesItems = [
+    [
+      { str: 'STATE BANK OF INDIA', x: 50, y: 780, width: 120 },
+      { str: 'Txn Date', x: 40, y: 740, width: 45 },
+      { str: 'Description', x: 120, y: 740, width: 120 },
+      { str: 'Debit', x: 320, y: 740, width: 40 },
+      { str: 'Credit', x: 390, y: 740, width: 40 },
+      { str: 'Balance', x: 460, y: 740, width: 50 },
+      { str: '01/03/2026', x: 40, y: 710, width: 50 },
+      { str: 'IMPS CREDIT', x: 120, y: 710, width: 70 },
+      { str: '25,000.00', x: 390, y: 710, width: 50 },
+      { str: '25,000.00', x: 460, y: 710, width: 50 }
+    ],
+    [
+      // Repeated header + duplicate row on page 2
+      { str: 'Txn Date', x: 40, y: 740, width: 45 },
+      { str: 'Description', x: 120, y: 740, width: 120 },
+      { str: 'Debit', x: 320, y: 740, width: 40 },
+      { str: 'Credit', x: 390, y: 740, width: 40 },
+      { str: 'Balance', x: 460, y: 740, width: 50 },
+      { str: '01/03/2026', x: 40, y: 710, width: 50 },
+      { str: 'IMPS CREDIT', x: 120, y: 710, width: 70 },
+      { str: '25,000.00', x: 390, y: 710, width: 50 },
+      { str: '25,000.00', x: 460, y: 710, width: 50 },
+      { str: '02/03/2026', x: 40, y: 690, width: 50 },
+      { str: 'ATM WITHDRAWAL', x: 120, y: 690, width: 80 },
+      { str: '2,000.00', x: 320, y: 690, width: 45 },
+      { str: '23,000.00', x: 460, y: 690, width: 50 }
+    ]
+  ];
+
+  const { matrix } = parsePdfTextItemsToMatrix(pagesItems);
+  const norm = normalizeMatrixToTransactions(matrix);
+  const report = analyzeTransactions(norm);
+  assert.equal(report.metadata.bankName, 'State Bank of India');
+  assert.equal(report.metadata.duplicatesRemoved, 1);
+  assert.equal(report.summary.totalTransactions, 2);
+  assert.equal(paiseToRupees(report.summary.totalCreditPaise), 25000);
+  assert.equal(paiseToRupees(report.summary.totalDebitPaise), 2000);
+});
+
+test('Missing balances do not fabricate zero balances or fake ABB', () => {
+  const rows = [
+    { Date: '2026-01-01', Description: 'Credit A', Debit: '', Credit: '1000', Balance: '' },
+    { Date: '2026-01-02', Description: 'Debit B', Debit: '400', Credit: '', Balance: '' }
+  ];
+  const report = analyzeTransactions(rows);
+  assert.equal(report.summary.abb.method, 'unavailable');
+  assert.equal(report.summary.abb.abbPaise, null);
+  assert.equal(report.summary.minBalance, null);
+  assert.equal(report.reconciliation.status, 'unavailable');
+});

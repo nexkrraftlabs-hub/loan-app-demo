@@ -1,0 +1,15 @@
+{
+  "name": "srs-financial-platform",
+  "version": "2.0.0",
+  "private": true,
+  "description": "SRS Financial Solutions — Bank Statement Analyzer & Financial Services Platform",
+  "type": "module",
+  "scripts": {
+    "build:env": "node scripts/build-env.mjs",
+    "test": "node --test tests/*.test.mjs",
+    "serve": "npx --yes serve -l 8000 ."
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

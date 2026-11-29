@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Website Branding | SRS Admin Console</title>
+  <meta name="robots" content="noindex, nofollow">
+  <link rel="icon" type="image/png" href="../assets/images/favicon.png">
+  <link rel="shortcut icon" href="../favicon.ico" type="image/x-icon">
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
+  <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css">
+  <link rel="stylesheet" href="../assets/css/style.css">
+  <link rel="stylesheet" href="../assets/css/dashboard.css">
+  <link rel="stylesheet" href="../assets/css/responsive.css">
+</head>
+<body style="visibility: hidden;">
+
+  <div class="fb-dash-wrapper">
+    <aside class="fb-dash-sidebar" id="adminSidebar">
+      <div class="fb-dash-brand">
+        <a class="fb-brand text-white text-decoration-none d-flex align-items-center gap-2" href="../index.html">
+          <img src="../assets/images/logo.png" alt="SRS Financial Solutions" class="srs-logo-dash">
+          <div class="d-flex flex-column">
+            <span class="fw-bold" style="font-size: 1.02rem; color: #FFFFFF; line-height: 1.1;">SRS <span style="color: #C6923B;">Admin</span></span>
+            <span class="text-white-50" style="font-size: 0.62rem; letter-spacing: 0.8px;">MANAGEMENT CONSOLE</span>
+          </div>
+        </a>
+      </div>
+
+      <ul class="fb-dash-menu"></ul>
+
+      <div class="fb-dash-user-card"></div>
+    </aside>
+
+    <main class="fb-dash-main">
+      <header class="fb-dash-topbar">
+        <div>
+          <h5 class="fw-bold text-navy mb-0">Website Branding & Contact Details</h5>
+          <small class="text-muted">Upload logos via Supabase Storage and update brand colors, numbers & social links live</small>
+        </div>
+        <div class="d-flex align-items-center gap-2 flex-wrap">
+          
+          <a href="../index.html" class="btn btn-sm btn-light border"><i class="bi bi-globe me-1"></i> Website</a>
+        </div>
+      </header>
+
+      <div class="fb-dash-content">
+        
+      <div class="card border shadow-sm p-4" style="border-radius:16px;">
+        <form id="brandingForm">
+          <div class="row g-3">
+            <div class="col-md-6"><label class="fb-form-label">Website Name *</label><input type="text" id="brWebsiteName" class="fb-form-control" required></div>
+            <div class="col-md-6"><label class="fb-form-label">Tagline</label><input type="text" id="brTagline" class="fb-form-control"></div>
+            <div class="col-12"><label class="fb-form-label">Website Description</label><textarea id="brDesc" class="fb-form-control" rows="2"></textarea></div>
+            <div class="col-md-6">
+              <label class="fb-form-label">Website Logo URL / Upload (Max 2 MB)</label>
+              <div class="d-flex align-items-center gap-3 mb-2">
+                <img id="brLogoPreview" src="../assets/images/logo.png" alt="Logo preview" style="height:44px;background:#f8fafc;padding:4px;border:1px solid #e2e8f0;border-radius:8px;">
+                <input type="file" id="brLogoFile" class="form-control form-control-sm" accept="image/png,image/jpeg,image/webp,image/svg+xml">
+              </div>
+              <input type="text" id="brLogoUrl" class="fb-form-control">
+            </div>
+            <div class="col-md-6">
+              <label class="fb-form-label">Favicon URL / Upload</label>
+              <input type="file" id="brFaviconFile" class="form-control form-control-sm mb-2" accept="image/png,image/x-icon,image/svg+xml">
+              <input type="text" id="brFaviconUrl" class="fb-form-control">
+            </div>
+            <div class="col-md-4"><label class="fb-form-label">Primary Color</label><input type="color" id="brPrimaryColor" class="form-control form-control-color w-100"></div>
+            <div class="col-md-4"><label class="fb-form-label">Secondary Blue Accent</label><input type="color" id="brSecondaryColor" class="form-control form-control-color w-100"></div>
+            <div class="col-md-4"><label class="fb-form-label">Positive Accent Color</label><input type="color" id="brAccentColor" class="form-control form-control-color w-100"></div>
+            <div class="col-md-4"><label class="fb-form-label">Contact Call Number *</label><input type="text" id="brContactNumber" class="fb-form-control" required></div>
+            <div class="col-md-4"><label class="fb-form-label">WhatsApp Number *</label><input type="text" id="brWhatsappNumber" class="fb-form-control" required></div>
+            <div class="col-md-4"><label class="fb-form-label">Business Email *</label><input type="email" id="brEmail" class="fb-form-control" required></div>
+            <div class="col-md-6"><label class="fb-form-label">Office Address</label><input type="text" id="brOfficeAddress" class="fb-form-control"></div>
+            <div class="col-md-6"><label class="fb-form-label">LinkedIn URL</label><input type="url" id="brLinkedin" class="fb-form-control"></div>
+            <div class="col-md-6"><label class="fb-form-label">Footer Copyright Text</label><input type="text" id="brFooterText" class="fb-form-control"></div>
+            <div class="col-md-6"><label class="fb-form-label">Compliance Disclaimer Text</label><textarea id="brDisclaimer" class="fb-form-control" rows="2"></textarea></div>
+          </div>
+          <div class="mt-4 text-end"><button type="submit" class="fb-btn-primary">Save &amp; Publish Branding</button></div>
+        </form>
+      </div>
+    
+      </div>
+    </main>
+  </div>
+
+  <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
+  
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <script src="../assets/js/supabase-config.js"></script>
+  <script src="../assets/js/supabase-client.js"></script>
+  <script src="../assets/js/main.js"></script>
+  <script src="../assets/js/admin.js"></script>
+</body>
+</html>

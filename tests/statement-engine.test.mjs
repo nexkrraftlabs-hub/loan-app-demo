@@ -196,3 +196,16 @@ test('Missing balances do not fabricate zero balances or fake ABB', () => {
   assert.equal(report.summary.minBalance, null);
   assert.equal(report.reconciliation.status, 'unavailable');
 });
+
+test('extractMobileNumber extracts labeled Indian mobile numbers from statement headers', () => {
+  const matrix = [
+    ['HDFC BANK LTD', '', '', '', ''],
+    ['Account Holder: AMIT VERMA', 'Mobile No: +91 98765-43210', 'Account No: 501001234567', '', ''],
+    ['Date', 'Description', 'Debit', 'Credit', 'Balance'],
+    ['01/03/2026', 'NEFT CR SALARY', '', '50,000.00', '50,000.00']
+  ];
+  const norm = normalizeMatrixToTransactions(matrix);
+  const report = analyzeTransactions(norm);
+  assert.equal(report.metadata.holderName, 'AMIT VERMA');
+  assert.equal(report.metadata.mobileNumber, '+91 9876543210');
+});

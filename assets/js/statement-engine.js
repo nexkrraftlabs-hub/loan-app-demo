@@ -284,9 +284,19 @@
 
   function extractAccountHolderName(text) {
     if (!text) return null;
-    const m = text.match(/(?:account\s*holder|customer\s*name|name)\s*[:\-]\s*([A-Za-z][A-Za-z.\s]{1,48}?)(?=\s{2,}|\s+(?:Account|A\/C|Acct|Branch|IFSC|Statement|Period|Customer|CIF|Date|Mobile|Address)\b|\r|\n|$)/i);
+    const m = text.match(/(?:account\s*holder|customer\s*name|name)\s*[:\-]\s*([A-Za-z][A-Za-z.\s]{1,48}?)(?=\s{2,}|\s+(?:Account|A\/C|Acct|Branch|IFSC|Statement|Period|Customer|CIF|Date|Mobile|Phone|Contact|Address)\b|\r|\n|$)/i);
     if (!m) return null;
     return m[1].replace(/\s+/g, ' ').trim();
+  }
+
+  function extractMobileNumber(text) {
+    if (!text) return null;
+    const labeled = text.match(/(?:mobile|mob|phone|contact|registered\s*mobile|tel)(?:\s*(?:no\.?|number|#))?\s*[:\-]?\s*((?:\+?91[\s-]?)?[6-9]\d{4}[\s-]?\d{5})/i);
+    if (labeled) {
+      const digits = labeled[1].replace(/\D/g, '').slice(-10);
+      if (/^[6-9]\d{9}$/.test(digits)) return `+91 ${digits}`;
+    }
+    return null;
   }
 
   function extractHeaderBalances(text) {
@@ -417,6 +427,7 @@
     }
     const maskedAccount = contextMeta.maskedAccount || extractMaskedAccount(preHeaderText);
     const holderName = contextMeta.holderName || extractAccountHolderName(preHeaderText);
+    const mobileNumber = contextMeta.mobileNumber || extractMobileNumber(preHeaderText);
     const headerBals = extractHeaderBalances(preHeaderText);
 
     let openingBalancePaise = headerBals.openingBalancePaise;
@@ -568,6 +579,7 @@
       bankName: detectedBank,
       maskedAccount,
       holderName,
+      mobileNumber,
       openingBalancePaise,
       statedClosingBalancePaise,
       skippedSummaryRows,
@@ -1173,6 +1185,7 @@
         bankName: normalized.bankName || 'Indian Bank Statement',
         maskedAccount: normalized.maskedAccount || null,
         holderName: normalized.holderName || null,
+        mobileNumber: normalized.mobileNumber || null,
         periodStart,
         periodEnd,
         totalTransactions: chronoTxns.length,
@@ -1399,6 +1412,7 @@
     detectBankName,
     extractMaskedAccount,
     extractAccountHolderName,
+    extractMobileNumber,
     extractHeaderBalances,
     mapHeaderColumns,
     findHeaderRowIndex,

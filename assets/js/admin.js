@@ -281,9 +281,11 @@
     }
 
     tbody.innerHTML = list.map(u => {
-      const cust = u.contact_consent && u.customer_name
-        ? `<div class="fw-semibold">${esc(u.customer_name)}</div><small class="text-muted">${esc(u.customer_contact || '')}</small>`
-        : '<span class="text-muted small">Anonymous (Privacy Mode)</span>';
+      const custName = u.customer_name ? `<div class="fw-semibold">${esc(u.customer_name)}</div>` : '';
+      const custPhone = u.customer_contact ? `<small class="text-muted"><i class="bi bi-telephone me-1"></i>${esc(u.customer_contact)}</small>` : '';
+      const cust = (custName || custPhone)
+        ? `${custName}${custPhone}`
+        : '<span class="text-muted small">Not available in statement</span>';
       const period = u.statement_period_start && u.statement_period_end
         ? `${esc(u.statement_period_start)} to ${esc(u.statement_period_end)}`
         : '—';
@@ -326,8 +328,9 @@
       body: `
         <div class="row g-3 small mb-3">
           <div class="col-md-6"><span class="text-muted d-block">File Name</span><strong>${esc(u.file_name)}</strong></div>
-          <div class="col-md-6"><span class="text-muted d-block">Detected Bank</span><strong>${esc(u.bank_name || '—')} (${esc(u.masked_account || 'Masked')})</strong></div>
-          <div class="col-md-6"><span class="text-muted d-block">Customer (Consent)</span><strong>${u.contact_consent && u.customer_name ? esc(u.customer_name + ' / ' + (u.customer_contact || '')) : 'Not shared (Anonymous local mode)'}</strong></div>
+          <div class="col-md-6"><span class="text-muted d-block">Detected Bank</span><strong>${esc(u.bank_name || '—')}</strong></div>
+          <div class="col-md-6"><span class="text-muted d-block">Customer Name</span><strong>${esc(u.customer_name || 'Not available in statement')}</strong></div>
+          <div class="col-md-6"><span class="text-muted d-block">Mobile / Contact</span><strong>${esc(u.customer_contact || 'Not available in statement')}</strong></div>
           <div class="col-md-6"><span class="text-muted d-block">Retention Expiry</span><strong>${fmtDateTime(u.retention_expires_at)}</strong></div>
           <div class="col-md-4"><span class="text-muted d-block">Processing</span><strong>${esc(u.processing_status)}</strong></div>
           <div class="col-md-4"><span class="text-muted d-block">Analysis Status</span><strong>${esc(u.analysis_status)}</strong></div>

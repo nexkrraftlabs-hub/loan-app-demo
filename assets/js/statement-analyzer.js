@@ -10,6 +10,7 @@
   const esc = (v) => (window.SRSSupabase ? window.SRSSupabase.escapeHtml(v) : String(v ?? '').replace(/[&<>"']/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m])));
 
   let currentReport = null;
+  let fullReportSnapshot = null;
   let filteredTransactions = [];
   let currentPage = 1;
   const itemsPerPage = 15;
@@ -26,6 +27,7 @@
     initDropZone();
     initSampleDataTrigger();
     initTableFilters();
+    initDateRangeControls();
     initPdfPasswordPrompt();
     initHomepagePreviewCharts();
   });
@@ -470,6 +472,15 @@
       extractionMethod: ctx.extractionMethod || 'client_parser'
     };
 
+    fullReportSnapshot = {
+      transactions: (report.transactions || []).slice(),
+      metadata: { ...report.metadata },
+      openingBalancePaise: report.reconciliation.openingBalancePaise,
+      statementClosingPaise: report.reconciliation.statementClosingPaise,
+      sourceMeta: { ...currentReport._sourceMeta }
+    };
+
+    syncDateRangeInputs(report.metadata.periodStart, report.metadata.periodEnd, true);
     renderDashboard(report, currentReport._sourceMeta);
 
     // Record to Supabase (for real uploads, or silently log metadata without leaking private txns)
@@ -1154,19 +1165,428 @@
     showToast('Statement CSV exported successfully!', 'success');
   };
 
+  function syncDateRangeInputs(minDate, maxDate, resetValues = false) {
+    const fromEl = document.getElementById('analysisFromDate');
+    const toEl = document.getElementById('analysisToDate');
+    if (!fromEl || !toEl) return;
+    if (minDate) {
+      fromEl.min = minDate;
+      toEl.min = minDate;
+    } else {
+      fromEl.removeAttribute('min');
+      toEl.removeAttribute('min');
+    }
+    if (maxDate) {
+      fromEl.max = maxDate;
+      toEl.max = maxDate;
+    } else {
+      fromEl.removeAttribute('max');
+      toEl.removeAttribute('max');
+    }
+    if (resetValues) {
+      fromEl.value = minDate || '';
+      toEl.value = maxDate || '';
+    }
+  }
+
+  function shiftIsoMonths(isoDate, monthsBack) {
+    if (!isoDate) return '';
+    const [y, m, d] = isoDate.split('-').map(Number);
+    const dt = new Date(Date.UTC(y, m - 1 - monthsBack, d));
+    const pad = n => String(n).padStart(2, '0');
+    return `${dt.getUTCFullYear()}-${pad(dt.getUTCMonth() + 1)}-${pad(dt.getUTCDate())}`;
+  }
+
+  function initDateRangeControls() {
+    const fromEl = document.getElementById('analysisFromDate');
+    const toEl = document.getElementById('analysisToDate');
+    document.getElementById('btnApplyDateRange')?.addEventListener('click', () => {
+      if (!fullReportSnapshot) return;
+      applyDateRangeFilter(fromEl?.value || '', toEl?.value || '');
+    });
+    document.getElementById('btnResetDateRange')?.addEventListener('click', () => {
+      if (!fullReportSnapshot) return;
+      const start = fullReportSnapshot.metadata.periodStart || '';
+      const end = fullReportSnapshot.metadata.periodEnd || '';
+      syncDateRangeInputs(start, end, true);
+      applyDateRangeFilter(start, end);
+    });
+    document.getElementById('btnPreset1M')?.addEventListener('click', () => {
+      if (!fullReportSnapshot || !fullReportSnapshot.metadata.periodEnd) return;
+      const end = fullReportSnapshot.metadata.periodEnd;
+      const minStart = fullReportSnapshot.metadata.periodStart || '';
+      let start = shiftIsoMonths(end, 1);
+      if (minStart && start < minStart) start = minStart;
+      if (fromEl) fromEl.value = start;
+      if (toEl) toEl.value = end;
+      applyDateRangeFilter(start, end);
+    });
+    document.getElementById('btnPreset3M')?.addEventListener('click', () => {
+      if (!fullReportSnapshot || !fullReportSnapshot.metadata.periodEnd) return;
+      const end = fullReportSnapshot.metadata.periodEnd;
+      const minStart = fullReportSnapshot.metadata.periodStart || '';
+      let start = shiftIsoMonths(end, 3);
+      if (minStart && start < minStart) start = minStart;
+      if (fromEl) fromEl.value = start;
+      if (toEl) toEl.value = end;
+      applyDateRangeFilter(start, end);
+    });
+  }
+
+  function applyDateRangeFilter(fromIso, toIso) {
+    if (!fullReportSnapshot) return;
+    if (fromIso && toIso && fromIso > toIso) {
+      showToast('From Date cannot be later than To Date.', 'error');
+      return;
+    }
+
+    const allTxns = fullReportSnapshot.transactions || [];
+    const subset = allTxns.filter(t => {
+      if (!t.date) return !fromIso && !toIso;
+      if (fromIso && t.date < fromIso) return false;
+      if (toIso && t.date > toIso) return false;
+      return true;
+    });
+
+    if (!subset.length) {
+      showToast('No transactions found in the selected date range.', 'info');
+      return;
+    }
+
+    const fullStart = fullReportSnapshot.metadata.periodStart;
+    const fullEnd = fullReportSnapshot.metadata.periodEnd;
+
+    let subOpeningPaise = null;
+    if (!fromIso || (fullStart && fromIso <= fullStart)) {
+      subOpeningPaise = fullReportSnapshot.openingBalancePaise;
+    } else {
+      const priorBalTxn = [...allTxns].reverse().find(t => t.date && t.date < fromIso && t.balancePaise !== null);
+      if (priorBalTxn) {
+        subOpeningPaise = priorBalTxn.balancePaise;
+      } else if (subset[0].balancePaise !== null) {
+        subOpeningPaise = subset[0].balancePaise - subset[0].creditPaise + subset[0].debitPaise;
+      }
+    }
+
+    let subClosingPaise = null;
+    if (!toIso || (fullEnd && toIso >= fullEnd)) {
+      subClosingPaise = fullReportSnapshot.statementClosingPaise;
+    } else {
+      const lastBal = [...subset].reverse().find(t => t.balancePaise !== null);
+      if (lastBal) subClosingPaise = lastBal.balancePaise;
+    }
+
+    const subReport = E.analyzeTransactions(subset, {
+      bankName: fullReportSnapshot.metadata.bankName,
+      maskedAccount: fullReportSnapshot.metadata.maskedAccount,
+      holderName: fullReportSnapshot.metadata.holderName,
+      openingBalancePaise: subOpeningPaise,
+      statedClosingBalancePaise: subClosingPaise,
+      periodStart: fromIso || fullStart,
+      periodEnd: toIso || fullEnd
+    });
+
+    subReport._sourceMeta = fullReportSnapshot.sourceMeta;
+    currentReport = subReport;
+    currentPage = 1;
+    renderDashboard(subReport, fullReportSnapshot.sourceMeta);
+    showToast(`Filtered analysis: ${subset.length} transactions (${subReport.metadata.periodStart || 'Start'} to ${subReport.metadata.periodEnd || 'End'})`, 'success');
+  }
+
+  function buildPrintReportElement() {
+    if (!currentReport) return null;
+    const existing = document.getElementById('srsPrintReport');
+    if (existing) existing.remove();
+
+    const r = currentReport;
+    const s = r.summary;
+    const rec = r.reconciliation;
+    const cf = r.cashFlowStability;
+    const meta = r._sourceMeta || {};
+    const periodText = r.metadata.periodStart && r.metadata.periodEnd
+      ? `${r.metadata.periodStart} to ${r.metadata.periodEnd}`
+      : 'Full Available Period';
+    const generatedAt = new Date().toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' });
+
+    const cfImg = cashFlowChartInstance ? cashFlowChartInstance.toBase64Image() : '';
+    const balImg = balanceTrendChartInstance ? balanceTrendChartInstance.toBase64Image() : '';
+    const catImg = categoryChartInstance ? categoryChartInstance.toBase64Image() : '';
+
+    const recLabel = rec.status === 'matched'
+      ? 'Reconciliation Matched (₹ 0 Diff)'
+      : rec.status === 'mismatch'
+        ? `Discrepancy Detected (${E.formatINR(Math.abs(rec.differencePaise || 0))})`
+        : 'Unavailable (Missing Opening/Closing Balance)';
+
+    const renderRowsOrEmpty = (rowsHtml, colSpan, emptyMsg) =>
+      rowsHtml && rowsHtml.trim()
+        ? rowsHtml
+        : `<tr><td colspan="${colSpan}" class="srs-pr-center" style="color:#64748b;padding:8px;">${esc(emptyMsg)}</td></tr>`;
+
+    const monthlyRows = (r.monthlySummary || []).map(m => `
+      <tr>
+        <td><strong>${esc(m.label)}</strong></td>
+        <td class="srs-pr-center">${m.creditCount}</td>
+        <td class="srs-pr-right srs-pr-green">${E.formatINR(m.creditPaise)}</td>
+        <td class="srs-pr-center">${m.debitCount}</td>
+        <td class="srs-pr-right srs-pr-red">${E.formatINR(m.debitPaise)}</td>
+        <td class="srs-pr-right" style="font-weight:700;">${E.formatINR(m.netPaise)}</td>
+        <td class="srs-pr-right">${m.closingBalancePaise !== null ? E.formatINR(m.closingBalancePaise) : '—'}</td>
+        <td class="srs-pr-center">${esc(m.status)}</td>
+      </tr>
+    `).join('');
+
+    const achRows = (r.achAnalysis.transactions || []).map(t => `
+      <tr>
+        <td>${esc(t.date || '—')}</td>
+        <td>${esc(t.description)}</td>
+        <td class="srs-pr-right srs-pr-red">${t.debitPaise > 0 ? E.formatINR(t.debitPaise) : '—'}</td>
+        <td class="srs-pr-right srs-pr-green">${t.creditPaise > 0 ? E.formatINR(t.creditPaise) : '—'}</td>
+      </tr>
+    `).join('');
+
+    const retRows = (r.returnAnalysis.transactions || []).map(t => `
+      <tr>
+        <td>${esc(t.date || '—')}</td>
+        <td>${esc(t.returnType || 'Bank Return')}</td>
+        <td>${esc(t.description)}</td>
+        <td class="srs-pr-right srs-pr-red">${E.formatINR(t.debitPaise || t.creditPaise || 0)}</td>
+      </tr>
+    `).join('');
+
+    const ecsRows = (r.ecsAnalysis.transactions || []).map(t => `
+      <tr>
+        <td>${esc(t.date || '—')}</td>
+        <td>${esc(t.description)}</td>
+        <td class="srs-pr-right srs-pr-red">${t.debitPaise > 0 ? E.formatINR(t.debitPaise) : '—'}</td>
+        <td class="srs-pr-right srs-pr-green">${t.creditPaise > 0 ? E.formatINR(t.creditPaise) : '—'}</td>
+      </tr>
+    `).join('');
+
+    const selfCombined = [
+      ...(r.selfTransactionAnalysis.confirmed || []).map(t => ({ ...t, _conf: 'Confirmed' })),
+      ...(r.selfTransactionAnalysis.probable || []).map(t => ({ ...t, _conf: 'Probable' }))
+    ];
+    const selfRows = selfCombined.map(t => `
+      <tr>
+        <td>${esc(t.date || '—')}</td>
+        <td>${esc(t._conf)}</td>
+        <td>${esc(t.description)}</td>
+        <td>${esc(t.selfReason || 'Pattern match')}</td>
+        <td class="srs-pr-right">${E.formatINR(t.debitPaise || t.creditPaise || 0)}</td>
+      </tr>
+    `).join('');
+
+    const repRows = (r.repeatedTransactionAnalysis.groups || []).map(g => `
+      <tr>
+        <td>${esc(g.label)}</td>
+        <td>${esc(g.frequency)}</td>
+        <td class="srs-pr-center">${g.count}</td>
+        <td>${esc((g.dates || []).join(', '))}</td>
+        <td class="srs-pr-right"><strong>${E.formatINR(g.totalPaise)}</strong></td>
+      </tr>
+    `).join('');
+
+    const ledgerRows = (r.transactions || []).map(t => `
+      <tr>
+        <td style="white-space:nowrap;">${esc(t.date || '—')}</td>
+        <td>${esc(t.reference || '—')}</td>
+        <td>${esc(t.description)}</td>
+        <td>${esc(t.category || 'General')}</td>
+        <td class="srs-pr-right srs-pr-red">${t.debitPaise > 0 ? E.formatINR(t.debitPaise) : '—'}</td>
+        <td class="srs-pr-right srs-pr-green">${t.creditPaise > 0 ? E.formatINR(t.creditPaise) : '—'}</td>
+        <td class="srs-pr-right"><strong>${t.balancePaise !== null ? E.formatINR(t.balancePaise) : '—'}</strong></td>
+      </tr>
+    `).join('');
+
+    const el = document.createElement('div');
+    el.id = 'srsPrintReport';
+    el.innerHTML = `
+      <div class="srs-pr-header">
+        <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;">
+          <div>
+            <div style="font-size:16px;font-weight:800;letter-spacing:-0.01em;">SRS FINANCIAL SOLUTIONS</div>
+            <div style="font-size:12px;opacity:0.9;">Bank Statement Financial &amp; Cash Flow Audit Report</div>
+          </div>
+          <div style="text-align:right;font-size:10px;opacity:0.9;">
+            <div><strong>Generated:</strong> ${esc(generatedAt)}</div>
+            <div><strong>Period:</strong> ${esc(periodText)}</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="srs-pr-meta-grid srs-pr-avoid-break">
+        <div class="srs-pr-meta-box"><div style="color:#64748b;font-size:9px;">BANK INSTITUTION</div><strong>${esc(r.metadata.bankName)}</strong></div>
+        <div class="srs-pr-meta-box"><div style="color:#64748b;font-size:9px;">ACCOUNT / HOLDER</div><strong>${esc(r.metadata.maskedAccount || 'Masked')}</strong>${r.metadata.holderName ? ` &bull; ${esc(r.metadata.holderName)}` : ''}</div>
+        <div class="srs-pr-meta-box"><div style="color:#64748b;font-size:9px;">SOURCE FILE &amp; PARSER</div><strong>${esc(meta.fileName || 'Statement')}</strong> (${esc(formatExtractionMethod(meta.extractionMethod))})</div>
+      </div>
+
+      <div class="srs-pr-kpi-grid">
+        <div class="srs-pr-kpi-card">
+          <div style="color:#64748b;font-size:9px;">TOTAL CREDITS (${s.creditCount})</div>
+          <div class="srs-pr-green" style="font-size:13px;">${E.formatINR(s.totalCreditPaise)}</div>
+        </div>
+        <div class="srs-pr-kpi-card">
+          <div style="color:#64748b;font-size:9px;">TOTAL DEBITS (${s.debitCount})</div>
+          <div class="srs-pr-red" style="font-size:13px;">${E.formatINR(s.totalDebitPaise)}</div>
+        </div>
+        <div class="srs-pr-kpi-card">
+          <div style="color:#64748b;font-size:9px;">NET CASH FLOW</div>
+          <div style="font-size:13px;font-weight:700;color:${s.netCashFlowPaise >= 0 ? '#059669' : '#DC2626'};">${E.formatINR(s.netCashFlowPaise)}</div>
+        </div>
+        <div class="srs-pr-kpi-card">
+          <div style="color:#64748b;font-size:9px;">AVERAGE BANK BALANCE (ABB)</div>
+          <div style="font-size:13px;font-weight:700;color:#0F2544;">${s.abb.abbPaise !== null ? E.formatINR(s.abb.abbPaise) : 'Unavailable'}</div>
+          <div style="font-size:8.5px;color:#64748b;">${s.abb.method === 'daily_closing_balance' ? `Daily Closing (${s.abb.dayCount} days)` : 'Tx-level balance'}</div>
+        </div>
+        <div class="srs-pr-kpi-card">
+          <div style="color:#64748b;font-size:9px;">MINIMUM BALANCE</div>
+          <div style="font-size:12px;font-weight:700;">${s.minBalance ? E.formatINR(s.minBalance.paise) : '—'}</div>
+          <div style="font-size:8.5px;color:#64748b;">${s.minBalance?.date || '—'}</div>
+        </div>
+        <div class="srs-pr-kpi-card">
+          <div style="color:#64748b;font-size:9px;">MAXIMUM BALANCE</div>
+          <div style="font-size:12px;font-weight:700;">${s.maxBalance ? E.formatINR(s.maxBalance.paise) : '—'}</div>
+          <div style="font-size:8.5px;color:#64748b;">${s.maxBalance?.date || '—'}</div>
+        </div>
+        <div class="srs-pr-kpi-card">
+          <div style="color:#64748b;font-size:9px;">TRANSACTIONS</div>
+          <div style="font-size:12px;font-weight:700;">${s.totalTransactions} Total</div>
+          <div style="font-size:8.5px;color:#64748b;">${s.creditCount} Cr / ${s.debitCount} Dr / ${s.otherCount} Other</div>
+        </div>
+        <div class="srs-pr-kpi-card">
+          <div style="color:#64748b;font-size:9px;">BANK RETURNS / BOUNCE</div>
+          <div class="srs-pr-red" style="font-size:12px;">${r.returnAnalysis.count} Txns</div>
+          <div style="font-size:8.5px;color:#64748b;">Amount: ${E.formatINR(r.returnAnalysis.totalAmountPaise)}</div>
+        </div>
+      </div>
+
+      <div class="srs-pr-section srs-pr-avoid-break">
+        <div class="srs-pr-section-title">1. Balance Reconciliation Check &mdash; <span class="srs-pr-badge">${esc(recLabel)}</span></div>
+        <table class="srs-pr-table">
+          <thead><tr><th>Opening Balance</th><th>(+) Total Credits</th><th>(&minus;) Total Debits</th><th>Expected Closing</th><th>Statement Closing</th><th>Difference</th></tr></thead>
+          <tbody>
+            <tr>
+              <td><strong>${rec.openingBalancePaise !== null ? E.formatINR(rec.openingBalancePaise) : '—'}</strong></td>
+              <td class="srs-pr-green">${E.formatINR(rec.totalCreditPaise)}</td>
+              <td class="srs-pr-red">${E.formatINR(rec.totalDebitPaise)}</td>
+              <td><strong>${rec.expectedClosingPaise !== null ? E.formatINR(rec.expectedClosingPaise) : '—'}</strong></td>
+              <td><strong>${rec.statementClosingPaise !== null ? E.formatINR(rec.statementClosingPaise) : '—'}</strong></td>
+              <td><strong>${rec.differencePaise !== null ? E.formatINR(rec.differencePaise) : '—'}</strong></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="srs-pr-section srs-pr-avoid-break">
+        <div class="srs-pr-section-title">2. Cash Flow Stability &amp; Visual Trends</div>
+        <div style="display:grid;grid-template-columns:repeat(6,1fr);gap:6px;margin-bottom:8px;">
+          <div class="srs-pr-meta-box"><div style="font-size:8.5px;color:#64748b;">Avg Monthly Cr</div><strong class="srs-pr-green">${E.formatINR(cf.avgMonthlyCreditPaise)}</strong></div>
+          <div class="srs-pr-meta-box"><div style="font-size:8.5px;color:#64748b;">Avg Monthly Dr</div><strong class="srs-pr-red">${E.formatINR(cf.avgMonthlyDebitPaise)}</strong></div>
+          <div class="srs-pr-meta-box"><div style="font-size:8.5px;color:#64748b;">Avg Monthly Net</div><strong>${E.formatINR(cf.avgMonthlyNetPaise)}</strong></div>
+          <div class="srs-pr-meta-box"><div style="font-size:8.5px;color:#64748b;">Cr Consistency</div><strong>${esc(cf.creditConsistency)}</strong></div>
+          <div class="srs-pr-meta-box"><div style="font-size:8.5px;color:#64748b;">Balance Trend</div><strong>${esc(cf.balanceTrend)}</strong></div>
+          <div class="srs-pr-meta-box"><div style="font-size:8.5px;color:#64748b;">Surplus / Deficit</div><strong>${cf.surplusMonths} / ${cf.deficitMonths} mo</strong></div>
+        </div>
+        ${(cfImg || balImg || catImg) ? `
+          <div class="srs-pr-charts-grid">
+            ${cfImg ? `<div class="srs-pr-chart-box"><div style="font-size:9px;font-weight:700;margin-bottom:4px;">Monthly Credit vs Debit</div><img src="${cfImg}" alt="Monthly Cash Flow Chart"></div>` : ''}
+            ${balImg ? `<div class="srs-pr-chart-box"><div style="font-size:9px;font-weight:700;margin-bottom:4px;">Daily Closing Balance Trend</div><img src="${balImg}" alt="Balance Trend Chart"></div>` : ''}
+            ${catImg ? `<div class="srs-pr-chart-box"><div style="font-size:9px;font-weight:700;margin-bottom:4px;">Expense Breakdown</div><img src="${catImg}" alt="Expense Category Chart"></div>` : ''}
+          </div>
+        ` : ''}
+      </div>
+
+      <div class="srs-pr-section">
+        <div class="srs-pr-section-title">3. Monthly Credit, Debit &amp; Surplus Summary</div>
+        <table class="srs-pr-table">
+          <thead><tr><th>Month</th><th class="srs-pr-center">Cr #</th><th class="srs-pr-right">Total Credit</th><th class="srs-pr-center">Dr #</th><th class="srs-pr-right">Total Debit</th><th class="srs-pr-right">Net Flow</th><th class="srs-pr-right">Closing Bal</th><th class="srs-pr-center">Status</th></tr></thead>
+          <tbody>${renderRowsOrEmpty(monthlyRows, 8, 'No dated monthly data available.')}</tbody>
+        </table>
+      </div>
+
+      <div class="srs-pr-section">
+        <div class="srs-pr-section-title">4. ACH / NACH Analysis (${r.achAnalysis.count} Txns &bull; Debit: ${E.formatINR(r.achAnalysis.debitPaise)} &bull; Credit: ${E.formatINR(r.achAnalysis.creditPaise)} &bull; Returns: ${r.achAnalysis.returnCount})</div>
+        <table class="srs-pr-table">
+          <thead><tr><th>Date</th><th>Particulars</th><th class="srs-pr-right">Debit</th><th class="srs-pr-right">Credit</th></tr></thead>
+          <tbody>${renderRowsOrEmpty(achRows, 4, 'No ACH/NACH transactions detected.')}</tbody>
+        </table>
+      </div>
+
+      <div class="srs-pr-section">
+        <div class="srs-pr-section-title">5. Bank Return / Bounce Analysis (${r.returnAnalysis.count} Txns &bull; Total: ${E.formatINR(r.returnAnalysis.totalAmountPaise)})</div>
+        <table class="srs-pr-table">
+          <thead><tr><th>Date</th><th>Return Type</th><th>Description</th><th class="srs-pr-right">Amount</th></tr></thead>
+          <tbody>${renderRowsOrEmpty(retRows, 4, 'No bank return / bounce transactions detected.')}</tbody>
+        </table>
+      </div>
+
+      <div class="srs-pr-section">
+        <div class="srs-pr-section-title">6. ECH / ECS Analysis (${r.ecsAnalysis.count} Txns &bull; Debit: ${E.formatINR(r.ecsAnalysis.debitPaise)} &bull; Credit: ${E.formatINR(r.ecsAnalysis.creditPaise)})</div>
+        <table class="srs-pr-table">
+          <thead><tr><th>Date</th><th>Particulars</th><th class="srs-pr-right">Debit</th><th class="srs-pr-right">Credit</th></tr></thead>
+          <tbody>${renderRowsOrEmpty(ecsRows, 4, 'No ECH/ECS transactions detected.')}</tbody>
+        </table>
+      </div>
+
+      <div class="srs-pr-section">
+        <div class="srs-pr-section-title">7. Self Transaction Analysis (${r.selfTransactionAnalysis.confirmedCount} Confirmed &bull; ${r.selfTransactionAnalysis.probableCount} Probable)</div>
+        <table class="srs-pr-table">
+          <thead><tr><th>Date</th><th>Confidence</th><th>Description</th><th>Match Basis</th><th class="srs-pr-right">Amount</th></tr></thead>
+          <tbody>${renderRowsOrEmpty(selfRows, 5, 'No self-transfer patterns detected.')}</tbody>
+        </table>
+      </div>
+
+      <div class="srs-pr-section">
+        <div class="srs-pr-section-title">8. Repeated &amp; Recurring Transactions (${r.repeatedTransactionAnalysis.groupCount} Groups &bull; ${r.repeatedTransactionAnalysis.totalRepeatedTransactions} Txns &bull; Total: ${E.formatINR(r.repeatedTransactionAnalysis.totalRepeatedAmountPaise)})</div>
+        <table class="srs-pr-table">
+          <thead><tr><th>Transaction Group</th><th>Frequency</th><th class="srs-pr-center">Count</th><th>Dates</th><th class="srs-pr-right">Total</th></tr></thead>
+          <tbody>${renderRowsOrEmpty(repRows, 5, 'No repeated transaction groups detected.')}</tbody>
+        </table>
+      </div>
+
+      <div class="srs-pr-section">
+        <div class="srs-pr-section-title">9. Complete Normalized Transaction Ledger (${r.transactions.length} Transactions)</div>
+        <table class="srs-pr-table">
+          <thead><tr><th>Date</th><th>Ref No</th><th>Description / Particulars</th><th>Category</th><th class="srs-pr-right">Debit (₹)</th><th class="srs-pr-right">Credit (₹)</th><th class="srs-pr-right">Balance (₹)</th></tr></thead>
+          <tbody>${renderRowsOrEmpty(ledgerRows, 7, 'No transactions available.')}</tbody>
+        </table>
+      </div>
+
+      <div style="font-size:9px;color:#64748b;border-top:1px solid #cbd5e1;padding-top:6px;margin-top:10px;">
+        <strong>SRS Financial Solutions</strong> &bull; Lucknow, Uttar Pradesh &bull; ${esc(cf.note || 'Transparent financial report generated strictly from observed statement transactions.')}
+      </div>
+    `;
+
+    document.body.appendChild(el);
+    return el;
+  }
+
+  window.addEventListener('beforeprint', () => {
+    if (currentReport) buildPrintReportElement();
+  });
+  window.addEventListener('afterprint', () => {
+    document.getElementById('srsPrintReport')?.remove();
+  });
+
   window.exportStatementPDF = function () {
     if (!currentReport) {
       showToast('No statement data to export.', 'info');
       return;
     }
-    window.print();
+    buildPrintReportElement();
+    setTimeout(() => {
+      window.print();
+    }, 80);
   };
 
   window.clearStatementData = function () {
     currentReport = null;
+    fullReportSnapshot = null;
     filteredTransactions = [];
     pendingPdfBytes = null;
     pendingPdfMeta = null;
+    document.getElementById('srsPrintReport')?.remove();
     if (cashFlowChartInstance) cashFlowChartInstance.destroy();
     if (balanceTrendChartInstance) balanceTrendChartInstance.destroy();
     if (categoryChartInstance) categoryChartInstance.destroy();

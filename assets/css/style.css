@@ -1671,3 +1671,154 @@ a:hover {
   white-space: normal;
   text-align: left;
 }
+
+/* ==========================================================================
+   DEDICATED CLEAN A4 PDF PRINT REPORT (HIDES WEBSITE CHROME)
+   ========================================================================== */
+#srsPrintReport {
+  display: none;
+}
+
+@media print {
+  @page {
+    size: A4 portrait;
+    margin: 10mm 10mm;
+  }
+  html,
+  body {
+    background: #ffffff !important;
+    color: #0f172a !important;
+    font-family: 'Inter', Arial, sans-serif !important;
+    font-size: 10.5px !important;
+    line-height: 1.4 !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+  body > *:not(#srsPrintReport) {
+    display: none !important;
+  }
+  #srsPrintReport {
+    display: block !important;
+    width: 100% !important;
+    max-width: 100% !important;
+  }
+  .srs-pr-header {
+    background: #0F2544 !important;
+    color: #ffffff !important;
+    padding: 14px 16px;
+    border-radius: 8px;
+    margin-bottom: 12px;
+  }
+  .srs-pr-meta-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 8px;
+    margin-bottom: 12px;
+  }
+  .srs-pr-meta-box {
+    border: 1px solid #cbd5e1;
+    border-radius: 6px;
+    padding: 7px 10px;
+    background: #f8fafc !important;
+  }
+  .srs-pr-kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 8px;
+    margin-bottom: 12px;
+    break-inside: avoid;
+  }
+  .srs-pr-kpi-card {
+    border: 1px solid #cbd5e1;
+    border-radius: 6px;
+    padding: 8px 10px;
+    background: #ffffff !important;
+  }
+  .srs-pr-section {
+    border: 1px solid #cbd5e1;
+    border-radius: 8px;
+    padding: 10px 12px;
+    margin-bottom: 12px;
+    background: #ffffff !important;
+  }
+  .srs-pr-avoid-break {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+  .srs-pr-section-title {
+    font-size: 12px;
+    font-weight: 700;
+    color: #0F2544;
+    border-bottom: 1px solid #e2e8f0;
+    padding-bottom: 5px;
+    margin: 0 0 8px 0;
+  }
+  .srs-pr-charts-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 10px;
+    margin-top: 8px;
+    break-inside: avoid;
+  }
+  .srs-pr-chart-box {
+    border: 1px solid #e2e8f0;
+    border-radius: 6px;
+    padding: 6px;
+    text-align: center;
+    background: #ffffff !important;
+  }
+  .srs-pr-chart-box img {
+    max-width: 100%;
+    height: auto;
+    max-height: 150px;
+    object-fit: contain;
+  }
+  .srs-pr-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 9.5px;
+  }
+  .srs-pr-table thead {
+    display: table-header-group;
+  }
+  .srs-pr-table tr {
+    break-inside: avoid;
+  }
+  .srs-pr-table th {
+    background: #f1f5f9 !important;
+    color: #0F2544 !important;
+    font-weight: 700;
+    text-align: left;
+    padding: 5px 6px;
+    border-bottom: 1.5px solid #94a3b8;
+  }
+  .srs-pr-table td {
+    padding: 4px 6px;
+    border-bottom: 1px solid #e2e8f0;
+    vertical-align: top;
+  }
+  .srs-pr-right {
+    text-align: right !important;
+  }
+  .srs-pr-center {
+    text-align: center !important;
+  }
+  .srs-pr-green {
+    color: #059669 !important;
+    font-weight: 700;
+  }
+  .srs-pr-red {
+    color: #DC2626 !important;
+    font-weight: 700;
+  }
+  .srs-pr-badge {
+    display: inline-block;
+    padding: 2px 6px;
+    border-radius: 999px;
+    font-size: 9px;
+    font-weight: 700;
+    border: 1px solid #cbd5e1;
+  }
+}

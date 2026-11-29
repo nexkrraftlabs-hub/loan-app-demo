@@ -284,7 +284,11 @@
     const sb = getClient();
     const { data, error } = await sb.auth.signInWithPassword({ email: email.trim(), password });
     if (error) throw error;
-    await sb.rpc('record_my_login').catch(() => {});
+    try {
+      await sb.rpc('record_my_login');
+    } catch {
+      // Non-fatal: login succeeds even if last_login_at RPC fails
+    }
     return data;
   }
 
@@ -421,7 +425,7 @@
   async function deleteStatementUpload(id, storagePath) {
     const sb = getClient();
     if (storagePath) {
-      await sb.storage.from('statements').remove([storagePath]).catch(() => {});
+      try { await sb.storage.from('statements').remove([storagePath]); } catch { /* ignore */ }
     }
     const { error } = await sb.from('statement_uploads').delete().eq('id', id);
     if (error) throw error;
@@ -434,7 +438,7 @@
     if (error) throw error;
     const row = Array.isArray(data) ? data[0] : data;
     if (row && Array.isArray(row.expired_storage_paths) && row.expired_storage_paths.length) {
-      await sb.storage.from('statements').remove(row.expired_storage_paths).catch(() => {});
+      try { await sb.storage.from('statements').remove(row.expired_storage_paths); } catch { /* ignore */ }
     }
     await logAdminActivity('purge_expired', 'statement_uploads', null, row || {});
     return row;

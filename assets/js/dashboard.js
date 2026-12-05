@@ -32,8 +32,6 @@
     if (sideName) sideName.textContent = name;
     const welcomeEl = document.getElementById('dashWelcomeName');
     if (welcomeEl) welcomeEl.textContent = first;
-    const cibilEl = document.getElementById('dashCibilScore');
-    if (cibilEl) cibilEl.textContent = profile?.cibil_score || '—';
   }
 
   async function loadCustomerData(user, profile) {

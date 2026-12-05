@@ -28,10 +28,18 @@
       return Math.round(raw * 100);
     }
 
-    let str = String(raw).trim();
-    if (!str || str === '-' || str === '--' || str === '—' || /^n\/?a$/i.test(str) || /^nil$/i.test(str)) {
+    let str = String(raw).trim()
+      .replace(/[−–—]/g, '-') // unicode minus / dashes
+      .replace(/ /g, ' ');
+    if (!str || /^-+$/.test(str) || /^n\/?a$/i.test(str) || /^nil$/i.test(str)) {
       return null;
     }
+
+    // Strip currency prefixes and Cr/Dr markers even when glued to digits (e.g. "1,234.00Cr", "Rs.500")
+    str = str
+      .replace(/^(?:INR|RS\.?|₹)\s*/i, '')
+      .replace(/\s*\(?\s*(?:CR|DR)\.?\s*\)?$/i, '')
+      .trim();
 
     let sign = 1;
     // Parenthesized negatives like (1,250.50)
@@ -81,7 +89,7 @@
     if (typeof raw === 'number') return parseAmountToPaise(raw);
     const s = String(raw).trim();
     if (!s) return null;
-    const isDr = /\bDR\.?$/i.test(s) || /\(DR\)/i.test(s);
+    const isDr = /DR\.?\s*\)?$/i.test(s) || /\(DR\)/i.test(s);
     const paise = parseAmountToPaise(s);
     if (paise === null) return null;
     if (isDr && paise > 0) return -paise;
@@ -174,7 +182,7 @@
     }
 
     // DD-MMM-YYYY or DD MMM YYYY or DD-MMM-YY or DD/MMM/YYYY
-    m = str.match(/^(\d{1,2})[\s./-]+([A-Za-z]{3,9})[\s./-]+(\d{2,4})$/);
+    m = str.match(/^(\d{1,2})[\s./-]*([A-Za-z]{3,9})[\s.,/-]+(\d{2,4})$/);
     if (m) {
       const d = Number(m[1]);
       const mo = MONTHS[m[2].toLowerCase()];
@@ -321,12 +329,12 @@
   const HEADER_SYNONYMS = {
     date: ['date', 'txn date', 'transaction date', 'tran date', 'tx date', 'post date', 'posting date', 'txn dt', 'tran dt', 'trans date'],
     valueDate: ['value date', 'val date', 'value dt', 'val dt'],
-    description: ['description', 'narration', 'particulars', 'transaction particulars', 'remarks', 'details', 'txn details', 'transaction remarks', 'memo', 'transaction description'],
+    description: ['description', 'narration', 'narrative', 'transaction narration', 'transaction details', 'particulars', 'transaction particulars', 'remarks', 'details', 'txn details', 'transaction remarks', 'memo', 'transaction description'],
     reference: ['ref no', 'reference', 'reference no', 'chq/ref no', 'chq./ref.no.', 'cheque no', 'utr', 'ref/cheque no', 'transaction id', 'txn ref', 'inst no', 'chq no'],
-    debit: ['debit', 'debit amount', 'withdrawal', 'withdrawal amt', 'withdrawal amt.', 'withdrawals', 'dr', 'dr.', 'debit(rs)', 'debit (inr)', 'debit amt'],
-    credit: ['credit', 'credit amount', 'deposit', 'deposit amt', 'deposit amt.', 'deposits', 'cr', 'cr.', 'credit(rs)', 'credit (inr)', 'credit amt'],
+    debit: ['debit', 'debits', 'paid out', 'money out', 'withdrawl', 'debit amount', 'withdrawal', 'withdrawal amt', 'withdrawal amt.', 'withdrawals', 'dr', 'dr.', 'debit(rs)', 'debit (inr)', 'debit amt'],
+    credit: ['credit', 'credits', 'paid in', 'money in', 'credit amount', 'deposit', 'deposit amt', 'deposit amt.', 'deposits', 'cr', 'cr.', 'credit(rs)', 'credit (inr)', 'credit amt'],
     amount: ['amount', 'txn amount', 'transaction amount', 'amount(inr)', 'amount (rs)'],
-    type: ['type', 'dr/cr', 'cr/dr', 'txn type', 'transaction type', 'd/c'],
+    type: ['type', 'dr/cr', 'cr/dr', 'debit/credit', 'credit/debit', 'tran type', 'dr cr', 'cr dr', 'txn type', 'transaction type', 'd/c'],
     balance: ['balance', 'closing balance', 'running balance', 'available balance', 'bal', 'balance(inr)', 'balance (rs)', 'closing bal']
   };
 
@@ -335,6 +343,7 @@
       .toLowerCase()
       .replace(/\(inr\)|\(rs\.?\)|₹/g, '')
       .replace(/[^a-z0-9/ ]+/g, ' ')
+      .replace(/\s*\/\s*/g, '/')
       .replace(/\s+/g, ' ')
       .trim();
   }
@@ -400,6 +409,19 @@
     return null;
   }
 
+  const MONEY_TOKEN_RX = /\(?-?(?:₹|Rs\.?|INR)?\s?\d{1,3}(?:,\d{2,3})*(?:\.\d{1,2})\)?(?:\s?(?:Cr|Dr|CR|DR)\.?)?(?![\d])|\(?-?(?:₹|Rs\.?|INR)?\s?\d+\.\d{2}\)?(?:\s?(?:Cr|Dr|CR|DR)\.?)?(?![\d])/g;
+
+  function directionOf(debitPaise, creditPaise) {
+    if (debitPaise > 0 && creditPaise === 0) return 'debit';
+    if (creditPaise > 0 && debitPaise === 0) return 'credit';
+    if (debitPaise > 0 && creditPaise > 0) return 'mixed';
+    return 'other';
+  }
+
+  function isFooterNoise(text) {
+    return /^(page\s*\d+|this is a (system|computer)[- ]generated|computer generated|\*+\s*end of statement|end of statement|generated on|statement generated|registered office|for any queries|customer care|toll free|please do not|unless the constituent|https?:\/\/|www\.)/i.test(String(text || '').trim());
+  }
+
   function normalizeMatrixToTransactions(matrix, contextMeta = {}) {
     const warnings = [];
     if (!Array.isArray(matrix) || matrix.length === 0) {
@@ -462,7 +484,15 @@
         continue;
       }
 
-      const noiseType = isSummaryOrHeaderNoise(rawDesc, row.join(' '));
+      const rowText = row.join(' ');
+      // End-of-statement summary block (e.g. "STATEMENT SUMMARY", "Opening Balance  Dr Count  Cr Count ... Closing Bal")
+      if (/statement\s+summary|account\s+summary|summary\s+of\s+(account|transactions)/i.test(rowText) ||
+          (/opening\s*bal/i.test(rowText) && /closing\s*bal/i.test(rowText)) ||
+          /\b(dr|debit)\s*count\b.*\b(cr|credit)\s*count\b/i.test(rowText)) {
+        if (transactions.length > 0) break;
+        continue;
+      }
+      const noiseType = isSummaryOrHeaderNoise(rawDesc, rowText);
       const balPaise = parseBalanceWithDrCr(rawBal);
 
       if (noiseType === 'opening_balance') {
@@ -488,7 +518,7 @@
         continue;
       }
 
-      const isoDate = parseDateToISO(rawDate, preferMDY);
+      let isoDate = parseDateToISO(rawDate, preferMDY);
       const isoValueDate = parseDateToISO(rawValDate, preferMDY);
 
       let debitPaise = 0;
@@ -508,7 +538,12 @@
           creditPaise = Math.abs(cParsed);
           amountDirectionKnown = true;
         }
-      } else if (colMap.amount !== undefined) {
+      }
+
+      let rawAmountPaise = null; // unsigned amount whose Dr/Cr direction is not yet known
+      let balPaiseFinal = balPaise;
+
+      if (!amountDirectionKnown && colMap.amount !== undefined) {
         const aRaw = String(row[colMap.amount] ?? '').trim();
         const typeRaw = colMap.type !== undefined ? String(row[colMap.type] || '').trim() : '';
         const aParsed = parseAmountToPaise(aRaw);
@@ -526,29 +561,70 @@
             amountDirectionKnown = true;
           } else if (aParsed > 0) {
             // Check narration direction if no type column
-            if (colMap.type === undefined) {
+            if (colMap.type === undefined && colMap.debit === undefined && colMap.credit === undefined) {
               // Signed convention: positive = credit
               creditPaise = aParsed;
               amountDirectionKnown = true;
             } else {
-              // Unclassified if type cell empty
-              amountDirectionKnown = false;
+              // Direction unknown — resolved later from the running balance / narration
+              rawAmountPaise = aParsed;
             }
           }
         }
       }
 
-      // Skip rows that have neither valid date nor amounts (e.g. continuation memo line with no context)
-      if (!isoDate && debitPaise === 0 && creditPaise === 0 && balPaise === null) {
-        // Append multi-line narration to previous txn if it looks like continuation text
-        if (transactions.length > 0 && rawDesc && !/^\d+$/.test(rawDesc)) {
-          transactions[transactions.length - 1].description = `${transactions[transactions.length - 1].description} ${rawDesc}`.trim();
+      // Fallback: amounts / balance that landed in a non-money cell (common in PDF column drift)
+      if (debitPaise === 0 && creditPaise === 0 && rawAmountPaise === null) {
+        const skipCols = new Set([colMap.date, colMap.valueDate, colMap.balance, colMap.debit, colMap.credit, colMap.amount].filter(v => v !== undefined));
+        const tokens = [];
+        row.forEach((cell, ci) => {
+          if (skipCols.has(ci)) return;
+          const cellStr = String(cell ?? '');
+          for (const m of cellStr.matchAll(MONEY_TOKEN_RX)) tokens.push({ ci, text: m[0], index: m.index });
+        });
+        if (tokens.length) {
+          if (balPaiseFinal === null && tokens.length >= 2) {
+            balPaiseFinal = parseBalanceWithDrCr(tokens[tokens.length - 1].text);
+            tokens.pop();
+          }
+          const amtTok = tokens[tokens.length - 1];
+          const amt = parseAmountToPaise(amtTok.text);
+          if (amt !== null && amt !== 0) {
+            if (/CR\.?\s*\)?$/i.test(amtTok.text)) creditPaise = Math.abs(amt);
+            else if (/DR\.?\s*\)?$/i.test(amtTok.text)) debitPaise = Math.abs(amt);
+            else rawAmountPaise = Math.abs(amt);
+          }
         }
-        continue;
       }
 
+      const hasMoney = debitPaise > 0 || creditPaise > 0 || rawAmountPaise !== null || balPaiseFinal !== null;
+      const lastTxn = transactions.length ? transactions[transactions.length - 1] : null;
+
+      // Rows without a date
       if (!isoDate) {
-        warnings.push(`Row ${i + 1}: Could not parse transaction date "${String(rawDate || '')}".`);
+        if (!hasMoney) {
+          // Multi-line narration continuation
+          if (lastTxn && rawDesc && !/^\d+$/.test(rawDesc) && !isFooterNoise(rawDesc)) {
+            lastTxn.description = `${lastTxn.description} ${rawDesc}`.trim();
+          }
+          continue;
+        }
+        // Amount line that belongs to the previous dated line (date & amounts printed on separate lines)
+        if (lastTxn && lastTxn.debitPaise === 0 && lastTxn.creditPaise === 0 && lastTxn.rawAmountPaise === null && lastTxn.balancePaise === null) {
+          lastTxn.debitPaise = debitPaise;
+          lastTxn.creditPaise = creditPaise;
+          lastTxn.rawAmountPaise = rawAmountPaise;
+          lastTxn.balancePaise = balPaiseFinal;
+          if (rawDesc) lastTxn.description = `${lastTxn.description === 'Transaction (No Description)' ? '' : lastTxn.description} ${rawDesc}`.trim();
+          if (!lastTxn.reference && rawRef) lastTxn.reference = rawRef;
+          continue;
+        }
+        // Statements that print the date only once per day: inherit previous transaction date
+        if (lastTxn && lastTxn.date) {
+          isoDate = lastTxn.date;
+        } else {
+          warnings.push(`Row ${i + 1}: Could not parse transaction date "${String(rawDate || '')}".`);
+        }
       }
 
       transactions.push({
@@ -560,13 +636,18 @@
         reference: rawRef || null,
         debitPaise,
         creditPaise,
-        balancePaise: balPaise,
-        direction: debitPaise > 0 && creditPaise === 0
-          ? 'debit'
-          : creditPaise > 0 && debitPaise === 0
-            ? 'credit'
-            : (amountDirectionKnown && (debitPaise > 0 || creditPaise > 0)) ? 'mixed' : 'other'
+        rawAmountPaise,
+        balancePaise: balPaiseFinal,
+        direction: directionOf(debitPaise, creditPaise)
       });
+    }
+
+    // Drop dated rows that carry no amount and no balance at all (headings / stray text lines)
+    for (let k = transactions.length - 1; k >= 0; k--) {
+      const t = transactions[k];
+      if (t.debitPaise === 0 && t.creditPaise === 0 && t.rawAmountPaise === null && t.balancePaise === null) {
+        transactions.splice(k, 1);
+      }
     }
 
     if (skippedHeaderRows > 0) {
@@ -599,90 +680,205 @@
   /* ==========================================================================
      5. PDF COORDINATE TEXT RECONSTRUCTION & OCR LINE PARSER
      ========================================================================== */
+  const PURE_MONEY_RX = /^\(?-?(?:₹|Rs\.?|INR)?\s?(?:\d{1,3}(?:,\d{2,3})+|\d+)\.\d{1,2}\)?(?:\s?(?:Cr|Dr|CR|DR)\.?)?$/;
+  const PURE_DATE_RX = /^(\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}|\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}[\s./-][A-Za-z]{3,9}[\s./,-]*\d{2,4})$/;
+
+  function splitWideItems(items) {
+    // Some PDFs emit several columns as a single string separated by runs of spaces
+    const out = [];
+    for (const it of items) {
+      const str = String(it.str || '');
+      if (!/\S\s{2,}\S/.test(str)) {
+        out.push(it);
+        continue;
+      }
+      const charW = (it.width || str.length * 4) / Math.max(1, str.length);
+      const re = /\S+(?:\s\S+)*/g;
+      let m;
+      while ((m = re.exec(str)) !== null) {
+        out.push({ ...it, str: m[0], x: it.x + m.index * charW, width: m[0].length * charW });
+      }
+    }
+    return out;
+  }
+
+  function clusterHeaderTokens(lines) {
+    // lines: array of item arrays (1 or 2 physical lines). Merge tokens that touch / overlap horizontally.
+    const toks = [];
+    lines.forEach((items, li) => {
+      for (const it of items) {
+        const text = String(it.str || '').trim();
+        if (!text) continue;
+        toks.push({ text, li, x: it.x, rightX: it.x + (it.width || text.length * 4), h: it.h || 8 });
+      }
+    });
+    toks.sort((a, b) => a.x - b.x);
+    const groups = [];
+    for (const t of toks) {
+      const g = groups[groups.length - 1];
+      const tol = Math.max(1.5, 0.45 * t.h);
+      if (g && t.x <= g.rightX + tol) {
+        g.toks.push(t);
+        g.rightX = Math.max(g.rightX, t.rightX);
+      } else {
+        groups.push({ x: t.x, rightX: t.rightX, toks: [t] });
+      }
+    }
+    return groups.map(g => ({
+      text: g.toks.slice().sort((a, b) => a.li - b.li || a.x - b.x).map(t => t.text).join(' '),
+      x: g.x,
+      rightX: g.rightX
+    }));
+  }
+
+  function headerQuality(map) {
+    const keys = Object.keys(map);
+    if (map.date === undefined) return 0;
+    if (map.debit === undefined && map.credit === undefined && map.amount === undefined) return 0;
+    if (keys.length < 3) return 0;
+    return keys.length + (map.debit !== undefined && map.credit !== undefined ? 2 : 0) + (map.balance !== undefined ? 1 : 0) + (map.description !== undefined ? 1 : 0);
+  }
+
   function parsePdfTextItemsToMatrix(pagesItems) {
-    // pagesItems: array of arrays of { str, x, y, width }
+    // pagesItems: array of arrays of { str, x, y, width, h }
     const allLines = [];
     let fullText = '';
 
     for (let pIdx = 0; pIdx < pagesItems.length; pIdx++) {
-      const items = (pagesItems[pIdx] || []).filter(it => it && String(it.str || '').trim() !== '');
-      // Group by y within 3pt tolerance (PDF y grows upwards; higher y = top of page)
+      const items = splitWideItems((pagesItems[pIdx] || []).filter(it => it && String(it.str || '').trim() !== ''));
+      // Group by y (PDF y grows upwards; higher y = top of page)
       const sorted = [...items].sort((a, b) => b.y - a.y || a.x - b.x);
       const yGroups = [];
 
       for (const it of sorted) {
-        let group = yGroups.find(g => Math.abs(g.y - it.y) <= 3.5);
+        const tol = Math.max(2, Math.min(4, (it.h || 8) * 0.45));
+        let group = yGroups.find(g => Math.abs(g.y - it.y) <= tol);
         if (!group) {
           group = { y: it.y, items: [] };
           yGroups.push(group);
         }
         group.items.push(it);
       }
+      yGroups.sort((a, b) => b.y - a.y);
 
       for (const g of yGroups) {
         g.items.sort((a, b) => a.x - b.x);
         const lineText = g.items.map(i => i.str.trim()).join(' ').replace(/\s+/g, ' ').trim();
-        // Skip page footer noise
         if (/^page\s+\d+\s*(of\s*\d+)?$/i.test(lineText)) continue;
         fullText += lineText + '\n';
         allLines.push({ page: pIdx + 1, y: g.y, items: g.items, text: lineText });
       }
     }
 
-    // Find header line to determine column X boundaries
+    // Find the table header (single line or split over two physical lines)
     let headerLineIdx = -1;
-    let colAnchors = [];
-    for (let i = 0; i < Math.min(allLines.length, 60); i++) {
-      const cells = allLines[i].items.map(it => it.str.trim());
-      const map = mapHeaderColumns(cells);
-      const matchedCount = Object.keys(map).length;
-      if (matchedCount >= 3 && map.date !== undefined && (map.debit !== undefined || map.credit !== undefined || map.amount !== undefined)) {
+    let headerSpan = 1;
+    let anchors = [];
+    let anchorMap = {};
+    const scanLimit = Math.min(allLines.length, 150);
+    for (let i = 0; i < scanLimit; i++) {
+      const single = clusterHeaderTokens([allLines[i].items]);
+      const singleMap = mapHeaderColumns(single.map(c => c.text));
+      let best = { q: headerQuality(singleMap), cols: single, map: singleMap, span: 1 };
+
+      const next = allLines[i + 1];
+      // A header continuation line carries words only — never amounts, dates or serial numbers
+      if (next && next.page === allLines[i].page && Math.abs(allLines[i].y - next.y) < 22 && next.items.every(it => !/\d/.test(it.str))) {
+        const dbl = clusterHeaderTokens([allLines[i].items, next.items]);
+        const dblMap = mapHeaderColumns(dbl.map(c => c.text));
+        const q2 = headerQuality(dblMap);
+        if (q2 > best.q) best = { q: q2, cols: dbl, map: dblMap, span: 2 };
+      }
+      if (best.q > 0) {
         headerLineIdx = i;
-        colAnchors = allLines[i].items.map((it, idx) => ({
-          idx,
-          text: it.str.trim(),
-          x: it.x,
-          rightX: it.x + (it.width || it.str.length * 4)
-        }));
+        headerSpan = best.span;
+        anchors = best.cols;
+        anchorMap = best.map;
         break;
       }
     }
 
-    // Fallback: regex line parsing if header wasn't cleanly split into separate x items
+    // Fallback: regex line parsing if no tabular header could be located
     if (headerLineIdx === -1) {
       return parseUnstructuredTextLines(fullText);
     }
 
-    // Build matrix using nearest column anchor X for each item below header
+    const headerTextSigs = new Set();
+    for (let k = 0; k < headerSpan; k++) headerTextSigs.add(allLines[headerLineIdx + k].text.toLowerCase().replace(/\s+/g, ''));
+
+    const moneyCols = ['debit', 'credit', 'amount', 'balance'].map(f => anchorMap[f]).filter(v => v !== undefined);
+    const dateCols = ['date', 'valueDate'].map(f => anchorMap[f]).filter(v => v !== undefined);
+    const mid = (a) => (a.x + a.rightX) / 2;
+
+    function nearestAmong(cols, item) {
+      const itemL = item.x;
+      const itemR = item.x + (item.width || item.str.length * 4);
+      const itemM = (itemL + itemR) / 2;
+      let best = cols[0];
+      let bestD = Infinity;
+      for (const c of cols) {
+        const a = anchors[c];
+        // Right-aligned, centred or left-aligned — take the best fit
+        const d = Math.min(Math.abs(itemR - a.rightX), Math.abs(itemM - mid(a)), Math.abs(itemL - a.x));
+        if (d < bestD) {
+          bestD = d;
+          best = c;
+        }
+      }
+      return best;
+    }
+
+    function textColumn(item) {
+      // Left-aligned text: the last column whose left edge is at/before the item (with tolerance)
+      const itemL = item.x;
+      const itemM = itemL + (item.width || item.str.length * 4) / 2;
+      // Item fully inside a header token span → that column
+      for (let c = 0; c < anchors.length; c++) {
+        if (itemM >= anchors[c].x - 2 && itemM <= anchors[c].rightX + 2) return c;
+      }
+      let col = 0;
+      for (let c = 0; c < anchors.length; c++) {
+        if (anchors[c].x <= itemL + 6) col = c;
+      }
+      return col;
+    }
+
     const matrix = [];
     for (let i = 0; i < headerLineIdx; i++) {
       matrix.push([allLines[i].text]);
     }
-    matrix.push(colAnchors.map(c => c.text));
+    matrix.push(anchors.map(c => c.text));
 
-    for (let i = headerLineIdx + 1; i < allLines.length; i++) {
+    for (let i = headerLineIdx + headerSpan; i < allLines.length; i++) {
       const line = allLines[i];
-      // Check if this line is a repeated header
-      const lineCells = line.items.map(it => it.str.trim());
+      const sig = line.text.toLowerCase().replace(/\s+/g, '');
+      if (headerTextSigs.has(sig)) continue; // repeated header on later pages
+      const lineCells = clusterHeaderTokens([line.items]).map(c => c.text);
       const repeatedCheck = mapHeaderColumns(lineCells);
-      if (repeatedCheck.date !== undefined && repeatedCheck.description !== undefined && (repeatedCheck.debit !== undefined || repeatedCheck.credit !== undefined || repeatedCheck.amount !== undefined)) {
+      if (repeatedCheck.date !== undefined && repeatedCheck.description !== undefined && (repeatedCheck.debit !== undefined || repeatedCheck.credit !== undefined || repeatedCheck.amount !== undefined || repeatedCheck.balance !== undefined)) {
         continue;
       }
+      if (isFooterNoise(line.text)) continue;
 
-      const row = new Array(colAnchors.length).fill('');
+      const row = new Array(anchors.length).fill('');
+      let lastCol = -1;
       for (const item of line.items) {
-        const itemMid = item.x + ((item.width || item.str.length * 4) / 2);
-        let bestCol = 0;
-        let bestDist = Infinity;
-        for (let c = 0; c < colAnchors.length; c++) {
-          const anchorMid = colAnchors[c].x + ((colAnchors[c].rightX - colAnchors[c].x) / 2);
-          const dist = Math.abs(itemMid - anchorMid);
-          if (dist < bestDist) {
-            bestDist = dist;
-            bestCol = c;
-          }
+        const str = item.str.trim();
+        let col;
+        if (/^\(?(cr|dr)\.?\)?$/i.test(str) && lastCol !== -1 && moneyCols.includes(lastCol) && row[lastCol] && !/(cr|dr)\.?\)?$/i.test(row[lastCol])) {
+          col = lastCol; // Cr / Dr marker printed as a separate glyph run right after an amount
+        } else if (/^\(?(cr|dr|c|d|debit|credit)\.?\)?$/i.test(str) && anchorMap.type !== undefined) {
+          col = anchorMap.type;
+        } else if (PURE_MONEY_RX.test(str) && moneyCols.length) {
+          col = nearestAmong(moneyCols, item);
+        } else if (PURE_DATE_RX.test(str) && dateCols.length && line.items.indexOf(item) < 3) {
+          col = nearestAmong(dateCols, item);
+          if (row[col]) col = textColumn(item);
+        } else {
+          col = textColumn(item);
         }
-        row[bestCol] = row[bestCol] ? `${row[bestCol]} ${item.str.trim()}` : item.str.trim();
+        row[col] = row[col] ? `${row[col]} ${str}` : str;
+        lastCol = col;
       }
       matrix.push(row);
     }
@@ -690,56 +886,90 @@
     return { matrix, rawText: fullText };
   }
 
+  function splitMoneyFromText(rest) {
+    const moneyTokenRx = /\(?-?(?:₹|Rs\.?|INR)?\s?(?:\d{1,3}(?:,\d{2,3})+|\d+)\.\d{2}\)?(?:\s?(?:Cr|Dr|CR|DR)\b\.?)?(?![\d])/g;
+    const matches = [...String(rest || '').matchAll(moneyTokenRx)];
+    const out = { desc: String(rest || '').trim(), debit: '', credit: '', amount: '', balance: '', count: matches.length };
+    if (!matches.length) return out;
+    const tok = (m) => m[0].trim();
+    const isZero = (m) => parseAmountToPaise(tok(m)) === 0;
+    const markerAmount = (text) => {
+      if (/CR\.?$/i.test(text)) out.credit = text;
+      else if (/DR\.?$/i.test(text)) out.debit = text;
+      else out.amount = text;
+    };
+
+    if (matches.length === 1) {
+      markerAmount(tok(matches[0]));
+      out.desc = out.desc.slice(0, matches[0].index).trim();
+      return out;
+    }
+
+    const last = matches[matches.length - 1];
+    const prev = matches[matches.length - 2];
+    out.balance = tok(last);
+    if (matches.length >= 3) {
+      const third = matches[matches.length - 3];
+      // Explicit Debit / Credit columns (one is often printed as 0.00)
+      if (isZero(third) && !isZero(prev)) {
+        out.credit = tok(prev);
+        out.desc = out.desc.slice(0, third.index).trim();
+        return out;
+      }
+      if (!isZero(third) && isZero(prev)) {
+        out.debit = tok(third);
+        out.desc = out.desc.slice(0, third.index).trim();
+        return out;
+      }
+      // Otherwise the third-last token is usually part of the narration — keep amount + balance only
+    }
+    markerAmount(tok(prev));
+    out.desc = out.desc.slice(0, prev.index).trim();
+    return out;
+  }
+
   function parseUnstructuredTextLines(text) {
     const lines = String(text || '').split(/\r?\n/).map(l => l.trim()).filter(Boolean);
-    const matrix = [['Date', 'Description', 'Debit', 'Credit', 'Balance']];
-    const dateStartRx = /^(\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}|\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}[\s./-][A-Za-z]{3,9}[\s./-]\d{2,4})\b\s*(.*)$/;
-    const moneyTokenRx = /(?:\(?[₹RsINR\s]*\d[\d,]*\.\d{2}\)?(?:\s*(?:Cr|Dr))?)/gi;
+    const matrix = [['Date', 'Description', 'Debit', 'Credit', 'Balance', 'Amount']];
+    const dateStartRx = /^(?:\d{1,4}\s+)?(\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}|\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}[\s./-]?[A-Za-z]{3,9}[\s.,/-]+\d{2,4})\b\s*(.*)$/;
 
     let currentRow = null;
     const preHeaderLines = [];
     let started = false;
+    const rowHasMoney = (r) => Boolean(r && (r[2] || r[3] || r[4] || r[5]));
 
     for (const line of lines) {
-      if (/^page\s+\d+/i.test(line)) continue;
+      if (/^page\s+\d+/i.test(line) || isFooterNoise(line)) continue;
       const dm = line.match(dateStartRx);
-      if (dm) {
+      if (dm && parseDateToISO(dm[1]) !== null) {
         started = true;
         if (currentRow) matrix.push(currentRow);
         const dateStr = dm[1];
         let rest = dm[2] || '';
-
-        const moneyMatches = [...rest.matchAll(moneyTokenRx)];
-        let debit = '', credit = '', balance = '';
-        if (moneyMatches.length >= 2) {
-          const last = moneyMatches[moneyMatches.length - 1];
-          const prev = moneyMatches[moneyMatches.length - 2];
-          balance = last[0].trim();
-          const amtText = prev[0].trim();
-          const firstMoneyIdx = prev.index;
-          if (moneyMatches.length >= 3) {
-            const third = moneyMatches[moneyMatches.length - 3];
-            debit = third[0].trim();
-            credit = amtText;
-            rest = rest.slice(0, third.index).trim();
-          } else {
-            // Single amount + balance: infer debit/credit from Cr/Dr marker or narration
-            if (/\bCR\b/i.test(amtText) || /\b(SALARY|CREDIT|CR|DEPOSIT|REFUND|NEFT CR|IMPS CR)\b/i.test(rest)) {
-              credit = amtText;
-            } else {
-              debit = amtText;
-            }
-            rest = rest.slice(0, firstMoneyIdx).trim();
-          }
-        }
-        currentRow = [dateStr, rest, debit, credit, balance];
+        // Drop a leading value-date column
+        const vd = rest.match(/^(\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}|\d{1,2}[\s./-]?[A-Za-z]{3,9}[\s.,/-]+\d{2,4})\s+(.*)$/);
+        if (vd && parseDateToISO(vd[1]) !== null) rest = vd[2];
+        const sp = splitMoneyFromText(rest);
+        currentRow = [dateStr, sp.desc, sp.debit, sp.credit, sp.balance, sp.amount];
       } else if (!started) {
         preHeaderLines.push([line]);
       } else if (currentRow) {
-        // Multi-line continuation unless it's opening/closing summary
         if (/^(opening|closing)\s*balance/i.test(line)) {
-          matrix.push(['', line, '', '', (line.match(moneyTokenRx) || [''])[0]]);
-        } else if (!/^(date|txn|particulars|narration)/i.test(line)) {
+          const sp = splitMoneyFromText(line);
+          matrix.push(['', line, '', '', sp.balance || sp.amount || sp.credit || sp.debit, '']);
+          continue;
+        }
+        if (/^(date|txn|particulars|narration|s\.?\s?no)/i.test(line)) continue;
+        const sp = splitMoneyFromText(line);
+        if (sp.count > 0 && !rowHasMoney(currentRow)) {
+          // Amounts printed on the line below the date / narration
+          currentRow[1] = `${currentRow[1]} ${sp.desc}`.trim();
+          currentRow[2] = sp.debit; currentRow[3] = sp.credit; currentRow[4] = sp.balance; currentRow[5] = sp.amount;
+        } else if (sp.count >= 2 && rowHasMoney(currentRow)) {
+          // Another transaction on the same date (date printed once per day)
+          matrix.push(currentRow);
+          currentRow = [currentRow[0], sp.desc, sp.debit, sp.credit, sp.balance, sp.amount];
+        } else {
           currentRow[1] = `${currentRow[1]} ${line}`.trim();
         }
       }
@@ -853,6 +1083,83 @@
   /* ==========================================================================
      7. CENTRAL CALCULATION ENGINE
      ========================================================================== */
+  function txnAbsAmount(t) {
+    if (t.debitPaise > 0 && t.creditPaise > 0) return Math.abs(t.creditPaise - t.debitPaise);
+    return t.debitPaise || t.creditPaise || t.rawAmountPaise || 0;
+  }
+
+  function balanceChainScore(seq) {
+    let score = 0;
+    let prev = null;
+    for (const t of seq) {
+      if (t.balancePaise === null || t.balancePaise === undefined) continue;
+      if (prev !== null) {
+        const amt = txnAbsAmount(t);
+        const d = t.balancePaise - prev;
+        if (amt > 0 && Math.abs(d) === amt) {
+          // Signed agreement scores higher than magnitude-only agreement
+          const signed = (t.creditPaise > 0 && t.debitPaise === 0 && d > 0) || (t.debitPaise > 0 && t.creditPaise === 0 && d < 0);
+          score += signed ? 2 : 1;
+        }
+      }
+      prev = t.balancePaise;
+    }
+    return score;
+  }
+
+  const CREDIT_HINT_RX = /\b(CR|CREDIT|CREDITED|DEPOSIT|SALARY|SAL|REFUND|REVERSAL|REV|INTEREST|INT\.?\s*PD|CASHBACK|DIVIDEND|BY\s+TRANSFER|BY\s+CASH|BY\s+CLG|NEFT\s*CR|IMPS\s*CR|UPI\s*CR|RTGS\s*CR|INWARD)\b/i;
+
+  function setDirection(t, signedPaise) {
+    if (signedPaise >= 0) {
+      t.creditPaise = signedPaise;
+      t.debitPaise = 0;
+    } else {
+      t.debitPaise = -signedPaise;
+      t.creditPaise = 0;
+    }
+    t.rawAmountPaise = null;
+  }
+
+  function repairWithBalanceChain(seq, openingPaise) {
+    const res = { swapped: 0, inferred: 0, guessed: 0 };
+    let prev = openingPaise;
+    let firstBalanceRow = true;
+    for (const t of seq) {
+      if (t.balancePaise === null || t.balancePaise === undefined) {
+        if (prev !== null && t.rawAmountPaise === null) prev += t.creditPaise - t.debitPaise;
+        else prev = null;
+        continue;
+      }
+      if (prev !== null) {
+        const d = t.balancePaise - prev;
+        const net = t.creditPaise - t.debitPaise;
+        if (d !== net || t.rawAmountPaise !== null) {
+          const candidates = [t.debitPaise, t.creditPaise, t.rawAmountPaise || 0].filter(a => a > 0);
+          if (candidates.some(a => a === Math.abs(d)) && d !== 0) {
+            if (t.rawAmountPaise === null) res.swapped++;
+            setDirection(t, d);
+          } else if (candidates.length === 0 && d !== 0) {
+            setDirection(t, d);
+            res.inferred++;
+          } else if (firstBalanceRow && openingPaise !== null) {
+            // Header opening balance did not chain into the first row — ignore it, keep row as parsed
+          }
+        }
+      }
+      firstBalanceRow = false;
+      prev = t.balancePaise;
+    }
+
+    // Rows whose direction is still unknown (no balance chain available)
+    for (const t of seq) {
+      if (t.rawAmountPaise !== null && t.rawAmountPaise > 0) {
+        setDirection(t, CREDIT_HINT_RX.test(String(t.description || '')) ? t.rawAmountPaise : -t.rawAmountPaise);
+        res.guessed++;
+      }
+    }
+    return res;
+  }
+
   function analyzeTransactions(rawInput, options = {}) {
     const rules = Object.assign({}, DEFAULT_RULES, options.rules || {});
     let normalized;
@@ -881,8 +1188,8 @@
     const warnings = [...(normalized.warnings || [])];
     const txns = normalized.transactions.map((t, idx) => ({
       ...t,
-      originalIndex: idx,
-      category: t.category || classifyCategory(t.description, t.direction)
+      rawAmountPaise: t.rawAmountPaise ?? null,
+      originalIndex: idx
     }));
 
     // Detect duplicate rows (identical date + normalized desc + debit + credit + balance)
@@ -916,6 +1223,12 @@
       }
       isReverseChrono = descSteps > ascSteps;
     }
+    // Running-balance chain is the most reliable ordering signal (works even when all rows share a date)
+    const fwdScore = balanceChainScore(deduped);
+    const revScore = balanceChainScore([...deduped].reverse());
+    if (fwdScore !== revScore && (fwdScore + revScore) >= 2) {
+      isReverseChrono = revScore > fwdScore;
+    }
 
     const chronoTxns = [...deduped].sort((a, b) => {
       if (a.date && b.date) {
@@ -925,6 +1238,44 @@
       else if (!a.date && b.date) return 1;
       return isReverseChrono ? b.originalIndex - a.originalIndex : a.originalIndex - b.originalIndex;
     });
+
+    // Use the running balance column to verify / repair Dr-Cr direction and recover missing amounts
+    const repair = repairWithBalanceChain(chronoTxns, normalized.openingBalancePaise ?? null);
+    if (repair.swapped > 0) {
+      warnings.push(`Auto-corrected Debit/Credit direction for ${repair.swapped} transaction(s) using the running balance.`);
+    }
+    if (repair.inferred > 0) {
+      warnings.push(`Recovered ${repair.inferred} transaction amount(s) from the running balance difference.`);
+    }
+    if (repair.guessed > 0) {
+      warnings.push(`${repair.guessed} transaction(s) had no Dr/Cr marker and no balance to verify — direction inferred from narration.`);
+    }
+    for (const t of chronoTxns) {
+      t.direction = directionOf(t.debitPaise, t.creditPaise);
+      if (!t.category) t.category = classifyCategory(t.description, t.direction);
+    }
+
+    // Opening balance: trust the header value only when it chains correctly into the first transaction
+    let openingBalancePaise = null;
+    let openingSource = 'unavailable';
+    const headerOpening = normalized.openingBalancePaise ?? null;
+    const firstBalIdx = chronoTxns.findIndex(t => t.balancePaise !== null);
+    let derivedOpening = null;
+    if (firstBalIdx !== -1) {
+      let net = 0;
+      for (let k = 0; k <= firstBalIdx; k++) net += chronoTxns[k].creditPaise - chronoTxns[k].debitPaise;
+      derivedOpening = chronoTxns[firstBalIdx].balancePaise - net;
+    }
+    if (headerOpening !== null && (derivedOpening === null || headerOpening === derivedOpening)) {
+      openingBalancePaise = headerOpening;
+      openingSource = 'statement_header';
+    } else if (derivedOpening !== null) {
+      openingBalancePaise = derivedOpening;
+      openingSource = 'derived_from_first_txn';
+    } else if (headerOpening !== null) {
+      openingBalancePaise = headerOpening;
+      openingSource = 'statement_header';
+    }
 
     // Core counters & aggregators (in exact integer paise)
     let totalCreditPaise = 0;
@@ -964,7 +1315,7 @@
 
     // Step-by-step balance continuity check
     const continuityMismatches = [];
-    let prevBal = normalized.openingBalancePaise;
+    let prevBal = openingBalancePaise;
 
     for (let i = 0; i < chronoTxns.length; i++) {
       const t = chronoTxns[i];
@@ -1122,28 +1473,26 @@
 
     // L. ABB — Average Bank Balance (Daily Closing Balance Carry-Forward Method)
     const abb = computeABB(chronoTxns, {
-      openingBalancePaise: normalized.openingBalancePaise,
+      openingBalancePaise,
       periodStart: options.periodStart || null,
       periodEnd: options.periodEnd || null
     });
 
-    // Reconciliation
-    const openingSource = normalized.openingBalancePaise !== null
-      ? 'statement_header'
-      : (chronoTxns.length > 0 && chronoTxns[0].balancePaise !== null ? 'derived_from_first_txn' : 'unavailable');
-    const openingBalancePaise = normalized.openingBalancePaise !== null
-      ? normalized.openingBalancePaise
-      : (chronoTxns.length > 0 && chronoTxns[0].balancePaise !== null
-        ? chronoTxns[0].balancePaise - chronoTxns[0].creditPaise + chronoTxns[0].debitPaise
-        : null);
-
-    const lastBalTxn = [...chronoTxns].reverse().find(t => t.balancePaise !== null);
-    const closingSource = normalized.statedClosingBalancePaise !== null
-      ? 'statement_footer'
-      : (lastBalTxn ? 'last_transaction_balance' : 'unavailable');
-    const statementClosingPaise = normalized.statedClosingBalancePaise !== null
-      ? normalized.statedClosingBalancePaise
-      : (lastBalTxn ? lastBalTxn.balancePaise : null);
+    // Reconciliation — closing balance comes from the last running balance printed on the statement
+    const lastBalIdx = (() => {
+      for (let k = chronoTxns.length - 1; k >= 0; k--) if (chronoTxns[k].balancePaise !== null) return k;
+      return -1;
+    })();
+    const statedFooter = normalized.statedClosingBalancePaise ?? null;
+    let statementClosingPaise = null;
+    let closingSource = 'unavailable';
+    if (lastBalIdx !== -1 && (lastBalIdx === chronoTxns.length - 1 || statedFooter === null)) {
+      statementClosingPaise = chronoTxns[lastBalIdx].balancePaise;
+      closingSource = 'last_transaction_balance';
+    } else if (statedFooter !== null) {
+      statementClosingPaise = statedFooter;
+      closingSource = 'statement_footer';
+    }
 
     const expectedClosingPaise = openingBalancePaise !== null
       ? openingBalancePaise + totalCreditPaise - totalDebitPaise

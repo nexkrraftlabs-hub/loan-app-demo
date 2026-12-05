@@ -209,3 +209,51 @@ test('extractMobileNumber extracts labeled Indian mobile numbers from statement 
   assert.equal(report.metadata.holderName, 'AMIT VERMA');
   assert.equal(report.metadata.mobileNumber, '+91 9876543210');
 });
+
+test('running balance repairs swapped Dr/Cr columns, unlabeled amounts and glued Cr/Dr markers', () => {
+  assert.equal(parseAmountToPaise('1,234.50Cr'), 123450);
+  assert.equal(parseBalanceWithDrCr('5,000.00Dr'), -500000);
+
+  // Debit/Credit values landed in the wrong columns for two rows; balance column is authoritative
+  const matrix = [
+    ['Date', 'Narration', 'Withdrawal Amt.', 'Deposit Amt.', 'Closing Balance'],
+    ['01/04/2024', 'NEFT CR SALARY', '', '50,000.00', '60,000.00'],
+    ['02/04/2024', 'UPI SWIGGY', '', '500.00', '59,500.00'],
+    ['03/04/2024', 'IMPS REFUND', '1,000.00', '', '60,500.00'],
+    ['04/04/2024', 'ATM WDL', '2,000.00', '', '58,500.00']
+  ];
+  const report = analyzeTransactions(normalizeMatrixToTransactions(matrix));
+  assert.equal(paiseToRupees(report.summary.totalDebitPaise), 2500);
+  assert.equal(paiseToRupees(report.summary.totalCreditPaise), 51000);
+  assert.equal(report.summary.debitCount, 2);
+  assert.equal(paiseToRupees(report.reconciliation.openingBalancePaise), 10000);
+  assert.equal(report.reconciliation.status, 'matched');
+
+  // Single Amount column + empty Dr/Cr type cells, newest-first ordering
+  const m2 = [
+    ['Txn Date', 'Particulars', 'Dr/Cr', 'Amount', 'Balance'],
+    ['05/04/2024', 'RENT', '', '15,000.00', '35,000.00 Cr'],
+    ['04/04/2024', 'SALARY', '', '40,000.00', '50,000.00 Cr'],
+    ['03/04/2024', 'GROCERY', '', '1,000.00', '10,000.00 Cr']
+  ];
+  const r2 = analyzeTransactions(normalizeMatrixToTransactions(m2));
+  assert.equal(paiseToRupees(r2.reconciliation.openingBalancePaise), 11000);
+  assert.equal(paiseToRupees(r2.summary.totalCreditPaise), 40000);
+  assert.equal(paiseToRupees(r2.summary.totalDebitPaise), 16000);
+  assert.equal(paiseToRupees(r2.reconciliation.statementClosingPaise), 35000);
+  assert.equal(r2.reconciliation.status, 'matched');
+});
+
+test('PDF text without a detectable table header falls back to line parsing with exact reconciliation', () => {
+  const text = [
+    'PUNJAB NATIONAL BANK',
+    '01/04/2024 UPI/DR/SWIGGY 250.00 9,750.00',
+    '02/04/2024 NEFT CR SALARY ACME 20,000.00 29,750.00',
+    '02/04/2024 ATM WDL 1,000.00 28,750.00'
+  ].join('\n');
+  const { matrix } = engine.parseUnstructuredTextLines(text);
+  const r = analyzeTransactions(normalizeMatrixToTransactions(matrix));
+  assert.equal(paiseToRupees(r.summary.totalCreditPaise), 20000);
+  assert.equal(paiseToRupees(r.summary.totalDebitPaise), 1250);
+  assert.equal(r.reconciliation.status, 'matched');
+});

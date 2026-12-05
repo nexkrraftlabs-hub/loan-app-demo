@@ -303,24 +303,28 @@
 
     for (let p = 1; p <= numPages; p++) {
       setProcessingProgress(true, `Extracting text (Page ${p} of ${numPages})`, 'Reading tabular columns across PDF pages', 30 + Math.round((p / numPages) * 35));
-      const page = await pdfDoc.getPage(p);
-      const tc = await page.getTextContent();
-      const items = (tc.items || []).map(it => {
-        const tx = it.transform || [1, 0, 0, 1, 0, 0];
-        return {
-          str: it.str || '',
-          x: tx[4] || 0,
-          y: tx[5] || 0,
-          width: it.width || 0
-        };
-      });
-      totalChars += items.map(i => i.str.trim()).join('').length;
-      pagesItems.push(items);
+      try {
+        const page = await pdfDoc.getPage(p);
+        const tc = await page.getTextContent();
+        const items = (tc.items || []).filter(it => typeof it.str === 'string').map(it => {
+          const tx = it.transform || [1, 0, 0, 1, 0, 0];
+          return {
+            str: it.str || '',
+            x: tx[4] || 0,
+            y: tx[5] || 0,
+            width: it.width || 0,
+            h: Math.abs(it.height || tx[3] || tx[0] || 8)
+          };
+        });
+        totalChars += items.map(i => i.str.trim()).join('').length;
+        pagesItems.push(items);
+      } catch (pageErr) {
+        pagesItems.push([]);
+      }
     }
 
     let extractionMethod = 'pdf_text';
-    let parsedPdf = E.parsePdfTextItemsToMatrix(pagesItems);
-    let norm = E.normalizeMatrixToTransactions(parsedPdf.matrix, { fileName: meta.file.name });
+    let norm = pickBestNormalization(pagesItems, meta.file.name);
 
     // If scanned / image-based PDF (very little text or zero extracted rows), run client-side OCR
     if ((totalChars < 60 || norm.transactions.length === 0) && typeof Tesseract !== 'undefined') {
@@ -363,6 +367,48 @@
       extractionMethod,
       consentMeta: meta.consentMeta
     });
+  }
+
+  // Run both the column-table reconstruction and the line-based parser, keep whichever
+  // produces the more complete & self-consistent (running-balance verified) transaction list.
+  function pickBestNormalization(pagesItems, fileName) {
+    const candidates = [];
+    try {
+      const tablePdf = E.parsePdfTextItemsToMatrix(pagesItems);
+      candidates.push(E.normalizeMatrixToTransactions(tablePdf.matrix, { fileName }));
+      if (tablePdf.rawText) {
+        const linePdf = E.parseUnstructuredTextLines(tablePdf.rawText);
+        candidates.push(E.normalizeMatrixToTransactions(linePdf.matrix, { fileName }));
+      }
+    } catch (_) { /* fall through to whichever candidate succeeded */ }
+    if (!candidates.length) return { transactions: [], warnings: ['No text could be read from this PDF.'] };
+    return candidates.reduce((best, cur) => (scoreNormalization(cur) > scoreNormalization(best) ? cur : best));
+  }
+
+  function scoreNormalization(norm) {
+    const txns = norm.transactions || [];
+    let score = 0;
+    let prev = null;
+    for (const t of txns) {
+      const amt = t.debitPaise || t.creditPaise || t.rawAmountPaise || 0;
+      if (amt > 0 && t.date) score += 2;
+      if (t.balancePaise !== null && t.balancePaise !== undefined) {
+        if (prev !== null && amt > 0 && Math.abs(t.balancePaise - prev) === amt) score += 3;
+        prev = t.balancePaise;
+      }
+    }
+    // Reverse-ordered statements chain in the other direction
+    let revScore = 0;
+    prev = null;
+    for (let i = txns.length - 1; i >= 0; i--) {
+      const t = txns[i];
+      const amt = t.debitPaise || t.creditPaise || t.rawAmountPaise || 0;
+      if (t.balancePaise !== null && t.balancePaise !== undefined) {
+        if (prev !== null && amt > 0 && Math.abs(t.balancePaise - prev) === amt) revScore += 3;
+        prev = t.balancePaise;
+      }
+    }
+    return score + revScore;
   }
 
   /* ==========================================================================

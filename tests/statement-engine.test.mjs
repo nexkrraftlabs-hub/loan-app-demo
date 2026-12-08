@@ -314,3 +314,52 @@ test('PDF rows whose cells wrap over several lines (OD/CC detailed statement, wr
   assert.ok(r.metadata.warnings.some(w => /overdraft/i.test(w)));
   assert.equal(r.reconciliation.status, 'matched');
 });
+
+test('PDF with a single signed "DEBIT/CREDIT (₹)" column and rows printed out of posting order reconciles', () => {
+  const it = (y, x, str) => ({ str, x, y, width: str.length * 4.2, h: 7 });
+  const R = (y, r, str) => it(y, r - str.length * 4.2, str);
+  const row = (y, n, date, desc, amt, bal) => [it(y, 62, n), it(y, 75, date), it(y, 202, desc), R(y, 461, amt), R(y, 523, bal)];
+  const page = [
+    it(719, 62, '#'), it(719, 75, 'TRANSACTION DATE'), it(719, 202, 'TRANSACTION DETAILS'), it(719, 407, 'DEBIT/CREDIT(₹)'), it(719, 483, 'BALANCE(₹)'),
+    ...row(690, '1', '03 Mar 2026', 'Opening cash deposit', '+10,000.00', '60,000.00'),
+    // Same day: printed fee first, but the bank posted the payment first (balances follow posting order)
+    ...row(670, '2', '03 Mar 2026', 'Service fee', '-3.00', '55,997.00'),
+    ...row(650, '3', '03 Mar 2026', 'GST on fee', '-0.54', '55,996.46'),
+    ...row(630, '4', '03 Mar 2026', 'Loan payment', '-4,000.00', '56,000.00'),
+    ...row(610, '5', '04 Mar 2026', 'NEFT received', '+1,500.00', '57,496.46')
+  ];
+  const r = analyzeTransactions(engine.extractBestFromPdfItems([page], {}));
+  assert.equal(r.summary.totalTransactions, 5);
+  assert.equal(paiseToRupees(r.reconciliation.openingBalancePaise), 50000);
+  assert.equal(paiseToRupees(r.summary.totalCreditPaise), 11500);
+  assert.equal(paiseToRupees(r.summary.totalDebitPaise), 4003.54);
+  assert.equal(paiseToRupees(r.reconciliation.statementClosingPaise), 57496.46);
+  assert.equal(r.reconciliation.status, 'matched');
+  assert.equal(r.metadata.continuityMismatches.length, 0);
+});
+
+test('PDF rows whose date line sits in the middle with balance halves above and below are rebuilt', () => {
+  const it = (y, x, str) => ({ str, x, y, width: str.length * 4.2, h: 7 });
+  const R = (y, r, str) => it(y, r - str.length * 4.2, str);
+  const band = (y, id, date, desc1, desc2, dr, cr, balTop, balBottom) => [
+    it(y + 8, 259, desc1), R(y + 8, 945, balTop),
+    it(y, 65, id), it(y, 165, date), ...(dr ? [R(y, 745, dr)] : []), ...(cr ? [R(y, 845, cr)] : []),
+    it(y - 8, 259, desc2), R(y - 8, 945, balBottom)
+  ];
+  const page = [
+    it(731, 662, 'Dr Amount'), it(731, 762, 'Cr Amount'),
+    it(722, 72, 'Txn No.'), it(722, 168, 'Txn Date'), it(722, 285, 'Description'), it(722, 871, 'Balance'),
+    // Newest first, overdraft balances
+    ...band(660, 'S1003', '05-11-2025', 'NEFT_OUT:ABC', 'TEST TRADERS', '2,00,000.00', '', '10,02,000.', '00 Dr.'),
+    ...band(600, 'S1002', '04-11-2025', 'UPI/CR/1234', 'SAMPLE', '', '50,000.00', '8,02,000.', '00 Dr.'),
+    ...band(540, 'S1001', '03-11-2025', 'CHARGES FOR', 'RTGS', '2,000.00', '', '8,52,000.', '00 Dr.'),
+    it(18, 901, 'Page No'), it(18, 951, '1')
+  ];
+  const r = analyzeTransactions(engine.extractBestFromPdfItems([page], {}));
+  assert.equal(r.summary.totalTransactions, 3);
+  assert.equal(paiseToRupees(r.reconciliation.openingBalancePaise), -850000);
+  assert.equal(paiseToRupees(r.summary.totalDebitPaise), 202000);
+  assert.equal(paiseToRupees(r.summary.totalCreditPaise), 50000);
+  assert.equal(paiseToRupees(r.reconciliation.statementClosingPaise), -1002000);
+  assert.equal(r.reconciliation.status, 'matched');
+});

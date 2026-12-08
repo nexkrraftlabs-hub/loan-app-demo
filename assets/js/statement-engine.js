@@ -374,6 +374,14 @@
       delete map.credit;
     }
 
+    // "DEBIT/CREDIT (₹)" with no other money column is a signed amount column (+500.00 / -500.00),
+    // not a Dr/Cr marker column
+    if (map.type !== undefined && map.amount === undefined && map.debit === undefined && map.credit === undefined &&
+        /₹|\b(rs|inr|amt|amount)\b/i.test(String(rowCells[map.type] || ''))) {
+      map.amount = map.type;
+      delete map.type;
+    }
+
     return map;
   }
 
@@ -419,7 +427,7 @@
   }
 
   function isFooterNoise(text) {
-    return /^(page\s*\d+|this is a (system|computer)[- ]generated|computer generated|\*+\s*end of statement|end of statement|generated on|statement generated|registered office|for any queries|customer care|toll free|please do not|unless the constituent|https?:\/\/|www\.)/i.test(String(text || '').trim());
+    return /^(page\s*(no\.?|number)?\s*[:.]?\s*\d+|this is a (system|computer)[- ]generated|computer generated|\*+\s*end of statement|end of statement|generated on|statement generated|registered office|for any queries|customer care|toll free|please do not|unless the constituent|https?:\/\/|www\.)/i.test(String(text || '').trim());
   }
 
   function normalizeMatrixToTransactions(matrix, contextMeta = {}) {
@@ -787,9 +795,33 @@
         const merged = mergeTouchingItems(g.items).map(i => ({ ...i, str: i.str.trim() })).filter(i => i.str);
         const lineText = merged.map(i => i.str).join(' ').replace(/\s+/g, ' ').trim();
         if (!lineText || /^page\s+\d+\s*(of\s*\d+)?$/i.test(lineText)) continue;
-        fullText += lineText + '\n';
         allLines.push({ page: pIdx + 1, y: g.y, items: merged, text: lineText });
       }
+    }
+    // Page masthead / footer: the same text at the same height on most pages (address block,
+    // "Account Type … (1234)", disclaimers). Flag them so they never become transactions.
+    const pageCount = pagesItems.length;
+    if (pageCount >= 3) {
+      const freq = new Map();
+      const keyOf = (l) => Math.round(l.y / 2) + '|' + l.text;
+      for (const l of allLines) {
+        const k = keyOf(l);
+        if (!freq.has(k)) freq.set(k, new Set());
+        freq.get(k).add(l.page);
+      }
+      const minPages = Math.max(3, Math.ceil(pageCount * 0.5));
+      for (const l of allLines) {
+        // A line carrying money is never boilerplate
+        if (freq.get(keyOf(l)).size >= minPages && !l.items.some(it => PURE_MONEY_RX.test(it.str))) l.boiler = true;
+      }
+    }
+    const seenBoiler = new Set();
+    for (const l of allLines) {
+      if (l.boiler) {
+        if (seenBoiler.has(l.text)) continue;
+        seenBoiler.add(l.text);
+      }
+      fullText += l.text + '\n';
     }
     return { allLines, fullText };
   }
@@ -823,6 +855,12 @@
   // Whole amounts or wrapped amount fragments ("1,50,000.", "00", ".00", "1,02,34,5", "67.89 Cr")
   const NUMERIC_FRAG_RX = /^\(?-?(?:₹|Rs\.?)?\s?(?:[\d,]*[.,][\d.,]*|\d{1,4})\)?(?:\s?(?:cr|dr)\.?)?$/i;
 
+  // First half of a date whose year wrapped onto the next line ("01-Mar-", "01/03/", "01 Mar")
+  const DATE_HEAD_RX = /^\d{1,2}[-/. ](?:[A-Za-z]{3,9}|\d{1,2})[-/. ,]*$/;
+
+  // Lines inside the table that carry figures but are not transactions
+  const NON_TXN_LINE_RX = /^\s*(brought|carried)\s+forward\b|^\s*(b\/f|c\/f)\b|\b(dr|debit)\.?\s*count\s*:?\s*\d+.*\b(cr|credit)\.?\s*count\b/i;
+
   const BAND_END_RX = /page\s*total|opening\s*bal(ance)?\s*:|closing\s*bal(ance)?\s*:|withdrawa?ls?\s*:|deposits?\s*:|legends?\s+used|end\s+of\s+statement|statement\s+summary|grand\s+total|^\s*total\b/i;
 
   // Join fragments of a cell that wrapped onto several lines ("1,50,000." + "00", "05/Nov/20" + "25")
@@ -835,8 +873,12 @@
 
   // bandMode: every transaction is a tall row whose cells wrap over several physical lines;
   // a new row starts only on a line that carries a full date in a date column.
+  // bandMode 'center': the date line sits in the middle of the row and wrapped text is printed both
+  // above and below it — each line joins the date line nearest to it.
   function buildMatrixFromHeader(allLines, cand, bandMode = false) {
-    const anchors = cand.anchors;
+    const centerMode = bandMode === 'center';
+    const parsedLines = [];
+    let anchors = cand.anchors;
     const anchorMap = cand.map;
     const headerTextSigs = new Set();
     for (let k = 0; k < cand.span; k++) headerTextSigs.add(allLines[cand.idx + k].text.toLowerCase().replace(/\s+/g, ''));
@@ -881,9 +923,10 @@
       for (let c = 0; c < anchors.length; c++) {
         if (itemM >= anchors[c].x - 2 && itemM <= anchors[c].rightX + 2) return c;
       }
+      // Between two headings: split the gap halfway (narration often starts well left of its heading)
       let col = 0;
-      for (let c = 0; c < anchors.length; c++) {
-        if (anchors[c].x <= itemL + 6) col = c;
+      for (let c = 1; c < anchors.length; c++) {
+        if (itemM > (anchors[c - 1].rightX + anchors[c].x) / 2) col = c;
       }
       return col;
     }
@@ -892,16 +935,53 @@
     for (let i = 0; i < cand.idx; i++) matrix.push([allLines[i].text]);
     matrix.push(anchors.map(c => c.text));
 
+    const isRepeatedHeader = (line) => {
+      if (headerTextSigs.has(line.text.toLowerCase().replace(/\s+/g, ''))) return true;
+      const m = mapHeaderColumns(clusterHeaderTokens([line.items]).map(c => c.text));
+      return m.date !== undefined && m.description !== undefined && (m.debit !== undefined || m.credit !== undefined || m.amount !== undefined || m.balance !== undefined);
+    };
+    // On later pages, everything above the repeated table header is the page masthead
+    // (customer address, account details, "(1234)" product codes …) — not transactions.
+    // Pages can be printed at different scales — re-read column positions from each page's own header
+    const pageAnchors = new Map();
+    const mapSig = JSON.stringify(anchorMap);
+    for (let i = 0; i < allLines.length; i++) {
+      const pg = allLines[i].page;
+      if (pg === allLines[cand.idx].page || pageAnchors.has(pg)) continue;
+      const nxt = allLines[i + 1];
+      const variants = [[allLines[i].items]];
+      if (nxt && nxt.page === pg && Math.abs(allLines[i].y - nxt.y) < 22) variants.push([allLines[i].items, nxt.items]);
+      search: for (const v of variants) {
+        for (const tol of [0.45, 0.15, 0]) {
+          const cols = clusterHeaderTokens(v, tol);
+          if (cols.length === anchors.length && JSON.stringify(mapHeaderColumns(cols.map(c => c.text))) === mapSig) {
+            pageAnchors.set(pg, cols);
+            break search;
+          }
+        }
+      }
+    }
+
+    const pageTableStart = new Map();
+    const headerPage = allLines[cand.idx].page;
+    for (let i = cand.idx + cand.span; i < allLines.length; i++) {
+      const pg = allLines[i].page;
+      if (pg === headerPage || pageTableStart.has(pg)) continue;
+      if (isRepeatedHeader(allLines[i])) pageTableStart.set(pg, i);
+    }
+
     let band = null;
     for (let i = cand.idx + cand.span; i < allLines.length; i++) {
       const line = allLines[i];
-      const sig = line.text.toLowerCase().replace(/\s+/g, '');
-      if (headerTextSigs.has(sig)) continue; // repeated header on later pages
-      const repeatedCheck = mapHeaderColumns(clusterHeaderTokens([line.items]).map(c => c.text));
-      if (repeatedCheck.date !== undefined && repeatedCheck.description !== undefined && (repeatedCheck.debit !== undefined || repeatedCheck.credit !== undefined || repeatedCheck.amount !== undefined || repeatedCheck.balance !== undefined)) {
+      if (pageTableStart.has(line.page) && i < pageTableStart.get(line.page)) continue;
+      anchors = pageAnchors.get(line.page) || cand.anchors;
+      if (line.boiler) continue;
+      if (isRepeatedHeader(line)) continue; // repeated header on later pages
+      if (isFooterNoise(line.text)) continue;
+      if (NON_TXN_LINE_RX.test(line.text)) {
+        band = null;
         continue;
       }
-      if (isFooterNoise(line.text)) continue;
 
       const row = new Array(anchors.length).fill('');
       let lastCol = -1;
@@ -925,7 +1005,9 @@
         } else if (moneyCols.length && NUMERIC_FRAG_RX.test(str) && moneyCols.includes(regionByRight(item))) {
           // Numbers are right-aligned: the column whose span (left edge → next column) holds the right edge
           col = regionByRight(item);
-        } else if (PURE_MONEY_RX.test(str) && moneyCols.length) {
+        } else if (PURE_MONEY_RX.test(str) && moneyCols.length &&
+                   item.x + (item.width || str.length * 4) >= Math.min(...moneyCols.map(c => anchors[c].x)) - 4) {
+          // (an amount lying wholly left of every money column is part of the narration, e.g. "Txn Amt. 1,00,000.00")
           col = nearestAmong(moneyCols, item);
         } else if (PURE_DATE_RX.test(str) && dateCols.length && pos < 3 && !bandMode &&
                    (descCol === undefined || item.x < anchors[descCol].x - 2)) {
@@ -937,7 +1019,7 @@
         }
         if (bandMode) {
           row[col] = smartJoin(row[col], str);
-          if (dateCols.includes(col) && parseDateToISO(str) !== null) hasDateCell = true;
+          if (dateCols.includes(col) && (parseDateToISO(str) !== null || DATE_HEAD_RX.test(str))) hasDateCell = true;
         } else {
           row[col] = row[col] ? `${row[col]} ${str}` : str;
         }
@@ -945,6 +1027,10 @@
       });
       if (!bandMode) {
         matrix.push(row);
+        continue;
+      }
+      if (centerMode) {
+        if (hasDateCell || !BAND_END_RX.test(line.text)) parsedLines.push({ row, hasDateCell, page: line.page, y: line.y });
         continue;
       }
       if (!hasDateCell && BAND_END_RX.test(line.text)) {
@@ -960,6 +1046,28 @@
           if (!row[c]) continue;
           band[c] = smartJoin(band[c], row[c]);
         }
+      }
+    }
+    if (centerMode) {
+      const groups = new Map(); // date line → member lines
+      const dateLines = parsedLines.filter(p => p.hasDateCell);
+      for (const d of dateLines) groups.set(d, [d]);
+      for (const p of parsedLines) {
+        if (p.hasDateCell) continue;
+        let best = null;
+        for (const d of dateLines) {
+          if (d.page !== p.page) continue;
+          if (!best || Math.abs(d.y - p.y) < Math.abs(best.y - p.y)) best = d;
+        }
+        if (best) groups.get(best).push(p);
+      }
+      for (const d of dateLines) {
+        const members = groups.get(d).sort((a, b) => b.y - a.y); // top to bottom
+        const out = new Array(anchors.length).fill('');
+        for (const m of members) {
+          for (let c = 0; c < m.row.length; c++) if (m.row[c]) out[c] = smartJoin(out[c], m.row[c]);
+        }
+        matrix.push(out);
       }
     }
     return matrix;
@@ -978,7 +1086,7 @@
     return {
       matrix: buildMatrixFromHeader(allLines, primary),
       rawText: fullText,
-      candidates: cands.flatMap(c => [buildMatrixFromHeader(allLines, c), buildMatrixFromHeader(allLines, c, true)])
+      candidates: cands.flatMap(c => [buildMatrixFromHeader(allLines, c), buildMatrixFromHeader(allLines, c, true), buildMatrixFromHeader(allLines, c, 'center')])
     };
   }
 
@@ -1339,6 +1447,34 @@
     t.rawAmountPaise = null;
   }
 
+  // Banks sometimes print a day's entries in a different order from the one they were posted in,
+  // so the printed balances jump around. Re-order rows (within the same date window) so that every
+  // balance follows from the one before it. Only rows whose direction is known take part.
+  function reorderByBalanceChain(seq) {
+    const known = (t) => t.balancePaise !== null && t.balancePaise !== undefined && t.rawAmountPaise === null && (t.debitPaise > 0) !== (t.creditPaise > 0);
+    let moved = 0;
+    let prev = null;
+    for (let i = 0; i < seq.length; i++) {
+      const t = seq[i];
+      if (t.balancePaise === null || t.balancePaise === undefined) { prev = null; continue; }
+      // (a row whose balance moved by its amount the other way is a Dr/Cr problem, not an order problem)
+      if (prev !== null && known(t) && Math.abs(t.balancePaise - prev) !== t.creditPaise + t.debitPaise) {
+        for (let j = i + 1; j < Math.min(seq.length, i + 8); j++) {
+          const c = seq[j];
+          if (!known(c) || (c.date && t.date && Math.abs(Date.parse(c.date) - Date.parse(t.date)) > 3 * 864e5)) continue;
+          if (c.balancePaise === prev + c.creditPaise - c.debitPaise) {
+            seq.splice(j, 1);
+            seq.splice(i, 0, c);
+            moved++;
+            break;
+          }
+        }
+      }
+      prev = seq[i].balancePaise;
+    }
+    return moved;
+  }
+
   function repairWithBalanceChain(seq, openingPaise) {
     const res = { swapped: 0, inferred: 0, guessed: 0, columnsInverted: false };
     let prev = openingPaise;
@@ -1346,7 +1482,21 @@
     let agree = 0;
     let disagree = 0;
     const verified = new Set();
-    for (const t of seq) {
+    const hasBal = (x) => x.balancePaise !== null && x.balancePaise !== undefined;
+    for (let i = 0; i < seq.length; i++) {
+      const t = seq[i];
+      // A zero-value entry (e.g. cheque return advice) sometimes prints "0.00" in the Balance column.
+      // If the next row carries on from the previous balance, that figure is not a balance.
+      if (hasBal(t) && prev !== null && t.balancePaise !== prev && !t.debitPaise && !t.creditPaise && !t.rawAmountPaise) {
+        const nx = seq.slice(i + 1).find(hasBal);
+        if (nx) {
+          const amt = Math.max(nx.debitPaise, nx.creditPaise, nx.rawAmountPaise || 0, Math.abs(nx.creditPaise - nx.debitPaise));
+          if (amt > 0 && Math.abs(nx.balancePaise - prev) === amt) {
+            t.balancePaise = null;
+            continue;
+          }
+        }
+      }
       if (t.balancePaise === null || t.balancePaise === undefined) {
         if (prev !== null && t.rawAmountPaise === null) prev += t.creditPaise - t.debitPaise;
         else prev = null;
@@ -1437,11 +1587,15 @@
 
     // Detect duplicate rows (identical date + normalized desc + debit + credit + balance)
     const seenKeys = new Map();
+
     const duplicateRows = [];
     const deduped = [];
     for (const t of txns) {
       const key = `${t.date || ''}|${String(t.description || '').trim()}|${t.debitPaise}|${t.creditPaise}|${t.balancePaise ?? ''}`;
-      if (seenKeys.has(key) && t.date && (t.debitPaise > 0 || t.creditPaise > 0)) {
+      // Same date, narration, amount and running balance = the same entry printed twice
+      // (e.g. overlapping days when several statements are merged into one PDF)
+      const isDup = seenKeys.has(key);
+      if (isDup && t.date && (t.debitPaise > 0 || t.creditPaise > 0)) {
         duplicateRows.push({ row: t.sourceRowIndex || t.originalIndex + 1, date: t.date, description: t.description });
         if (options.deduplicateExact !== false) {
           continue;
@@ -1473,7 +1627,13 @@
       isReverseChrono = revScore > fwdScore;
     }
 
-    const chronoTxns = [...deduped].sort((a, b) => {
+    // When the running balance chains through the rows in statement order, that order is the truth —
+    // banks print rows by posting time, which is not always date order (value-dated / back-dated entries).
+    const balRows = deduped.filter(t => t.balancePaise !== null && t.balancePaise !== undefined).length;
+    const chainFollowsStatement = balRows >= 3 && Math.max(fwdScore, revScore) >= 1.2 * (balRows - 1);
+    const chronoTxns = chainFollowsStatement
+      ? (isReverseChrono ? [...deduped].reverse() : [...deduped])
+      : [...deduped].sort((a, b) => {
       if (a.date && b.date) {
         if (a.date < b.date) return -1;
         if (a.date > b.date) return 1;
@@ -1483,6 +1643,7 @@
     });
 
     // Use the running balance column to verify / repair Dr-Cr direction and recover missing amounts
+    reorderByBalanceChain(chronoTxns);
     const repair = repairWithBalanceChain(chronoTxns, normalized.openingBalancePaise ?? null);
     if (repair.columnsInverted) {
       warnings.push('The Withdrawal / Deposit columns in this file move the running balance the opposite way to their labels — Debit / Credit have been taken from the balance movement.');
@@ -2019,6 +2180,7 @@
     parsePdfTextItemsToMatrix,
     extractBestFromPdfItems,
     scoreNormalization,
+    _pdf: { buildPdfLines, findHeaderCandidates, buildMatrixFromHeader },
     parseUnstructuredTextLines,
     detectReturnTransaction,
     analyzeTransactions

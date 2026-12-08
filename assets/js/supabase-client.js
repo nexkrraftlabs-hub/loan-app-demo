@@ -254,6 +254,34 @@
     return { uploadId, storagePath };
   }
 
+  // Marker stored in statement_uploads.error_message so admins can filter user-reported problems
+  const REPORTED_PROBLEM_TAG = '[USER_REPORTED_PROBLEM]';
+
+  // A visitor reports that a statement was analysed wrongly and (with explicit consent) shares the file
+  async function reportStatementProblem({ file, note, customerName, customerContact, summary, bankName, periodStart, periodEnd, reconciliationStatus }) {
+    if (!file) throw new Error('No statement file to send.');
+    const ext = String(file.name.split('.').pop() || '').toLowerCase();
+    const fmt = ['pdf', 'csv', 'xls', 'xlsx'].includes(ext) ? ext : 'pdf';
+    const message = [REPORTED_PROBLEM_TAG, note ? 'Note: ' + note : '', summary ? '(' + summary + ')' : '']
+      .filter(Boolean).join(' ').slice(0, 1000);
+    return recordStatementSubmission({
+      file_name: file.name,
+      file_format: fmt,
+      file_size_bytes: file.size,
+      contact_consent: true,
+      customer_name: customerName || null,
+      customer_contact: customerContact || null,
+      bank_name: bankName || null,
+      statement_period_start: periodStart || null,
+      statement_period_end: periodEnd || null,
+      extraction_method: fmt === 'pdf' ? 'pdf_text' : fmt === 'csv' ? 'csv_parser' : 'excel_parser',
+      processing_status: 'partial',
+      analysis_status: 'warning',
+      reconciliation_status: ['matched', 'mismatch', 'unavailable'].includes(reconciliationStatus) ? reconciliationStatus : 'unavailable',
+      error_message: message
+    }, null, file);
+  }
+
   /* --------------------------------------------------------------------------
      AUTH & PROFILE MANAGEMENT
      -------------------------------------------------------------------------- */
@@ -456,6 +484,8 @@
     submitContactLead,
     submitLoanApplication,
     recordStatementSubmission,
+    reportStatementProblem,
+    REPORTED_PROBLEM_TAG,
     getSession,
     getCurrentUser,
     getMyProfile,

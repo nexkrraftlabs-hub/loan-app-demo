@@ -365,6 +365,17 @@
         </div>
 
         <div id="extractionWarningsBox" class="alert alert-warning border-0 mt-3 mb-0 d-none"></div>
+
+        <!-- Check against the totals printed by the bank itself -->
+        <div id="bankCheckBox" class="mt-3 d-none"></div>
+
+        <!-- Rows whose running balance does not follow — review & correct -->
+        <div id="mismatchReviewBox" class="mt-3 d-none"></div>
+
+        <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mt-3 pt-3 border-top">
+          <small class="text-muted">Numbers look wrong? Correct any row with the <i class="fa-solid fa-pen-to-square"></i> button in the transaction ledger, or send us the statement.</small>
+          <button type="button" id="btnReportProblem" class="btn btn-sm btn-outline-danger d-none"><i class="fa-solid fa-flag me-1"></i> Report a problem with this analysis</button>
+        </div>
       </div>
 
       <!-- Core Financial KPI Grid (G, H, I, J, K, L) -->
@@ -685,6 +696,7 @@
                 <th class="text-end">Debit (₹)</th>
                 <th class="text-end">Credit (₹)</th>
                 <th class="text-end">Balance (₹)</th>
+                <th class="text-center" style="width: 48px;"><span class="visually-hidden">Edit</span></th>
               </tr>
             </thead>
             <tbody id="statementTableBody"></tbody>
@@ -724,6 +736,102 @@
             <div class="d-flex justify-content-end gap-2">
               <button type="button" class="btn btn-light border" data-bs-dismiss="modal">Cancel</button>
               <button type="submit" class="fb-btn-primary">Unlock &amp; Analyze</button>
+            </div>
+          </form>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Edit / Correct a Transaction Modal -->
+  <div class="modal fade" id="txnEditModal" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered modal-lg">
+      <div class="modal-content border-0 shadow-lg" style="border-radius: 16px;">
+        <div class="modal-header bg-light border-bottom px-4 py-3">
+          <h5 class="modal-title fw-bold text-navy"><i class="fa-solid fa-pen-to-square text-primary me-2"></i><span id="txnEditTitle">Correct Transaction</span></h5>
+          <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+        </div>
+        <div class="modal-body p-4">
+          <p class="small text-muted mb-3">Check this row against your PDF and fix anything that was read wrongly. All totals, reconciliation and analytics are recalculated instantly in your browser.</p>
+          <div id="txnEditContext" class="small mb-3"></div>
+          <form id="txnEditForm" novalidate>
+            <div class="row g-3">
+              <div class="col-md-4">
+                <label class="fb-form-label" for="txnEditDate">Date</label>
+                <input type="date" id="txnEditDate" class="fb-form-control">
+              </div>
+              <div class="col-md-8">
+                <label class="fb-form-label" for="txnEditDesc">Description / Particulars</label>
+                <input type="text" id="txnEditDesc" class="fb-form-control" maxlength="300">
+              </div>
+              <div class="col-md-4">
+                <label class="fb-form-label" for="txnEditDebit">Debit / Withdrawal (₹)</label>
+                <input type="text" inputmode="decimal" id="txnEditDebit" class="fb-form-control" placeholder="0.00">
+              </div>
+              <div class="col-md-4">
+                <label class="fb-form-label" for="txnEditCredit">Credit / Deposit (₹)</label>
+                <input type="text" inputmode="decimal" id="txnEditCredit" class="fb-form-control" placeholder="0.00">
+              </div>
+              <div class="col-md-4">
+                <label class="fb-form-label" for="txnEditBalance">Balance after this row (₹)</label>
+                <input type="text" inputmode="decimal" id="txnEditBalance" class="fb-form-control" placeholder="Leave blank if not printed">
+                <small class="text-muted">Overdraft / Dr balance: enter with a minus sign</small>
+              </div>
+            </div>
+            <div id="txnEditError" class="alert alert-danger py-2 small d-none mt-3 mb-0"></div>
+            <div class="d-flex flex-wrap justify-content-between gap-2 mt-4">
+              <div class="d-flex flex-wrap gap-2">
+                <button type="button" id="txnEditDeleteBtn" class="btn btn-sm btn-outline-danger"><i class="fa-solid fa-trash me-1"></i> Remove this row</button>
+                <button type="button" id="txnEditInsertBtn" class="btn btn-sm btn-outline-secondary"><i class="fa-solid fa-plus me-1"></i> Add a missing row below</button>
+              </div>
+              <div class="d-flex gap-2">
+                <button type="button" class="btn btn-light border" data-bs-dismiss="modal">Cancel</button>
+                <button type="submit" class="fb-btn-primary">Save &amp; Recalculate</button>
+              </div>
+            </div>
+          </form>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Report a Problem Modal -->
+  <div class="modal fade" id="reportProblemModal" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered">
+      <div class="modal-content border-0 shadow-lg" style="border-radius: 16px;">
+        <div class="modal-header bg-light border-bottom px-4 py-3">
+          <h5 class="modal-title fw-bold text-navy"><i class="fa-solid fa-flag text-danger me-2"></i>Report a Problem</h5>
+          <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+        </div>
+        <div class="modal-body p-4">
+          <p class="small text-muted mb-3">
+            Send this statement to the SRS team so we can fix how <strong id="reportProblemFileName">this file</strong> is read. It is stored in a private, access-controlled vault, used only to improve the analyzer, and deleted automatically after the retention period.
+          </p>
+          <form id="reportProblemForm" novalidate>
+            <div class="mb-3">
+              <label class="fb-form-label" for="reportProblemNote">What looks wrong? (optional)</label>
+              <textarea id="reportProblemNote" class="fb-form-control" rows="3" maxlength="500" placeholder="e.g. Closing balance should be ₹ 12,345.00; some rows are missing in March"></textarea>
+            </div>
+            <div class="row g-2 mb-3">
+              <div class="col-md-6">
+                <label class="fb-form-label" for="reportProblemName">Your Name (optional)</label>
+                <input type="text" id="reportProblemName" class="fb-form-control" maxlength="120">
+              </div>
+              <div class="col-md-6">
+                <label class="fb-form-label" for="reportProblemContact">Mobile / Email (optional)</label>
+                <input type="text" id="reportProblemContact" class="fb-form-control" maxlength="180">
+              </div>
+            </div>
+            <div class="form-check mb-3">
+              <input class="form-check-input" type="checkbox" id="reportProblemConsent">
+              <label class="form-check-label small" for="reportProblemConsent">
+                I agree to share this bank statement file with SRS Financial Solutions to investigate and improve the analyzer.
+              </label>
+            </div>
+            <div id="reportProblemError" class="alert alert-danger py-2 small d-none mb-3"></div>
+            <div class="d-flex justify-content-end gap-2">
+              <button type="button" class="btn btn-light border" data-bs-dismiss="modal">Cancel</button>
+              <button type="submit" id="reportProblemSubmit" class="btn btn-danger"><i class="fa-solid fa-paper-plane me-1"></i> Send Report</button>
             </div>
           </form>
         </div>

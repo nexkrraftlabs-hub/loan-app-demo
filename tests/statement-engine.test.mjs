@@ -363,3 +363,48 @@ test('PDF rows whose date line sits in the middle with balance halves above and 
   assert.equal(paiseToRupees(r.reconciliation.statementClosingPaise), -1002000);
   assert.equal(r.reconciliation.status, 'matched');
 });
+
+test('reads the totals a bank prints on its statement and compares them with the analysis', () => {
+  const summaryTable = [
+    'STATEMENT SUMMARY :-',
+    'Opening Balance Dr Count Cr Count Debits Credits Closing Bal',
+    '1,000.00 2 1 700.00 500.00 800.00'
+  ].join('\n');
+  const s = engine.extractBankStatedFigures(summaryTable);
+  assert.equal(s.opening[0].value, 100000);
+  assert.equal(s.debitCount[0].value, 2);
+  assert.equal(s.creditCount[0].value, 1);
+  assert.equal(s.totalDebit[0].value, 70000);
+  assert.equal(s.totalCredit[0].value, 50000);
+  assert.equal(s.closing[0].value, 80000);
+
+  const inline = engine.extractBankStatedFigures('Page Total Opening Bal: 5,000.00 Withdrawls: 1,250.50 Deposits: 300.00\nCleared Balance : 4,049.50Cr');
+  assert.equal(inline.opening[0].value, 500000);
+  assert.equal(inline.totalDebit[0].value, 125050);
+  assert.equal(inline.totalCredit[0].value, 30000);
+  assert.equal(inline.closing[0].value, 404950);
+
+  // Transaction rows are never read as summary figures
+  assert.equal(engine.extractBankStatedFigures('01/04/2025 Closing balance transfer 100.00 900.00').closing.length, 0);
+
+  const ours = { opening: 100000, closing: 80000, totalDebit: 70000, totalCredit: 50000, debitCount: 2, creditCount: 1 };
+  assert.equal(engine.compareWithBankStated(s, ours).status, 'match');
+  const off = engine.compareWithBankStated(s, { ...ours, totalDebit: 69000, closing: 81000 });
+  assert.equal(off.status, 'differs');
+  assert.equal(off.fields.filter(f => f.status === 'differs').map(f => f.key).sort().join(','), 'closing,totalDebit');
+  assert.equal(engine.compareWithBankStated(engine.extractBankStatedFigures('no totals here'), ours).status, 'none');
+});
+
+test('a row corrected by the user is kept as entered and re-analysed', () => {
+  const rows = [
+    { date: '2025-04-01', description: 'OPENING CREDIT', debitPaise: 0, creditPaise: 100000, balancePaise: 100000 },
+    { date: '2025-04-02', description: 'UPI PAYMENT', debitPaise: 0, creditPaise: 25000, balancePaise: 75000, userEdited: true },
+    { date: '2025-04-03', description: 'SALARY', debitPaise: 0, creditPaise: 50000, balancePaise: 125000 }
+  ];
+  const r = analyzeTransactions(rows, { openingBalancePaise: 0 });
+  const edited = r.transactions.find(t => t.userEdited);
+  assert.equal(edited.creditPaise, 25000);
+  assert.equal(edited.debitPaise, 0);
+  assert.equal(r.metadata.continuityMismatches.length, 1);
+  assert.equal(r.metadata.continuityMismatches[0].index, r.transactions.indexOf(edited));
+});

@@ -1451,7 +1451,7 @@
   // so the printed balances jump around. Re-order rows (within the same date window) so that every
   // balance follows from the one before it. Only rows whose direction is known take part.
   function reorderByBalanceChain(seq) {
-    const known = (t) => t.balancePaise !== null && t.balancePaise !== undefined && t.rawAmountPaise === null && (t.debitPaise > 0) !== (t.creditPaise > 0);
+    const known = (t) => !t.userEdited && t.balancePaise !== null && t.balancePaise !== undefined && t.rawAmountPaise === null && (t.debitPaise > 0) !== (t.creditPaise > 0);
     let moved = 0;
     let prev = null;
     for (let i = 0; i < seq.length; i++) {
@@ -1487,7 +1487,7 @@
       const t = seq[i];
       // A zero-value entry (e.g. cheque return advice) sometimes prints "0.00" in the Balance column.
       // If the next row carries on from the previous balance, that figure is not a balance.
-      if (hasBal(t) && prev !== null && t.balancePaise !== prev && !t.debitPaise && !t.creditPaise && !t.rawAmountPaise) {
+      if (hasBal(t) && !t.userEdited && prev !== null && t.balancePaise !== prev && !t.debitPaise && !t.creditPaise && !t.rawAmountPaise) {
         const nx = seq.slice(i + 1).find(hasBal);
         if (nx) {
           const amt = Math.max(nx.debitPaise, nx.creditPaise, nx.rawAmountPaise || 0, Math.abs(nx.creditPaise - nx.debitPaise));
@@ -1511,7 +1511,7 @@
           if (d === net) agree++;
           else if (d === -net) disagree++;
         }
-        if (d !== net || t.rawAmountPaise !== null) {
+        if ((d !== net || t.rawAmountPaise !== null) && !t.userEdited) { // a row the user corrected is kept as entered
           const candidates = [t.debitPaise, t.creditPaise, t.rawAmountPaise || 0].filter(a => a > 0);
           if (candidates.some(a => a === Math.abs(d)) && d !== 0) {
             if (t.rawAmountPaise === null) res.swapped++;
@@ -1553,6 +1553,98 @@
     return res;
   }
 
+  /* --------------------------------------------------------------------------
+     BANK-STATED FIGURES: the totals a bank prints on its own statement
+     (summary blocks, page totals, opening / closing lines) — used as an
+     independent check of the analysis
+     -------------------------------------------------------------------------- */
+  const STATED_AMT = String.raw`(-?\(?(?:₹|Rs\.?|INR)?\s?\d[\d,]*\.\d{2}\)?(?:\s?(?:Cr|Dr)\b\.?)?)`;
+  const STATED_RULES = [
+    { key: 'opening', strong: true, rx: /\bopening\s*bal(?:ance)?\b(?:\s*(?:as\s*on|on)\s*[\w\/.-]+)?\s*[:\-]?\s*/i },
+    { key: 'opening', strong: false, rx: /\b(?:balance\s*b\/f|brought\s*forward|balance\s*brought\s*forward)\s*[:\-]?\s*/i },
+    { key: 'closing', strong: true, rx: /\bclosing\s*bal(?:ance)?\b(?:\s*(?:as\s*on|on)\s*[\w\/.-]+)?\s*[:\-]?\s*/i },
+    { key: 'closing', strong: false, rx: /\b(?:cleared\s*balance|available\s*balance|effective\s*available(?:\s*balance)?|balance\s*c\/f|carried\s*forward)\s*[:\-]?\s*(?:₹\s*)?/i },
+    { key: 'totalDebit', strong: true, rx: /\b(?:total\s+(?:debits?|withdrawa?ls?|dr\.?)(?:\s*amount)?|withdrawa?ls?\s*:|debits?\s*:)\s*[:\-]?\s*/i },
+    { key: 'totalCredit', strong: true, rx: /\b(?:total\s+(?:credits?|deposits?|cr\.?)(?:\s*amount)?|deposits?\s*:|credits?\s*:)\s*[:\-]?\s*/i }
+  ];
+  const STATED_TABLE_LABELS = [
+    { key: 'opening', rx: /opening\s*bal(?:ance)?/i },
+    { key: 'debitCount', rx: /\b(?:dr|debit)\.?\s*count/i },
+    { key: 'creditCount', rx: /\b(?:cr|credit)\.?\s*count/i },
+    { key: 'totalDebit', rx: /\b(?:total\s*)?(?:debits|withdrawals)\b/i },
+    { key: 'totalCredit', rx: /\b(?:total\s*)?(?:credits|deposits)\b/i },
+    { key: 'closing', rx: /closing\s*bal(?:ance)?/i }
+  ];
+
+  function extractBankStatedFigures(rawText) {
+    const found = { opening: [], closing: [], totalDebit: [], totalCredit: [], debitCount: [], creditCount: [] };
+    const lines = String(rawText || '').split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+    const startsWithDate = (l) => /^\d{1,2}[-\/. ](?:\d{1,2}|[A-Za-z]{3,9})[-\/. ]\d{2,4}\b/.test(l) || /^\d{4}-\d{2}-\d{2}\b/.test(l);
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (startsWithDate(line)) continue; // transaction rows are not summaries
+      // Summary table: a line of labels followed by a line of the same number of figures
+      const labels = STATED_TABLE_LABELS.map(L => ({ key: L.key, m: L.rx.exec(line) })).filter(x => x.m);
+      if (labels.length >= 3 && lines[i + 1]) {
+        const vals = lines[i + 1].split(/\s+/).filter(t => /^-?[\d,]+(?:\.\d{1,2})?(?:Cr|Dr)?$/i.test(t));
+        if (vals.length === labels.length && vals.length === lines[i + 1].split(/\s+/).length) {
+          labels.sort((a, b) => a.m.index - b.m.index).forEach((L, k) => {
+            const isCount = /Count$/.test(L.key);
+            const v = isCount ? (/^\d+$/.test(vals[k]) ? Number(vals[k]) : null) : parseBalanceWithDrCr(vals[k]);
+            if (v !== null) found[L.key].push({ value: v, strong: true });
+          });
+          i++;
+          continue;
+        }
+      }
+      for (const rule of STATED_RULES) {
+        const rx = new RegExp(rule.rx.source + STATED_AMT, 'ig');
+        let m;
+        while ((m = rx.exec(line)) !== null) {
+          const v = parseBalanceWithDrCr(m[1]);
+          if (v !== null) found[rule.key].push({ value: v, strong: rule.strong });
+        }
+      }
+      let m;
+      const dcRx = /\b(?:dr|debit)\.?\s*count\s*[:\-]?\s*(\d+)/ig;
+      while ((m = dcRx.exec(line)) !== null) found.debitCount.push({ value: Number(m[1]), strong: true });
+      const ccRx = /\b(?:cr|credit)\.?\s*count\s*[:\-]?\s*(\d+)/ig;
+      while ((m = ccRx.exec(line)) !== null) found.creditCount.push({ value: Number(m[1]), strong: true });
+    }
+    return found;
+  }
+
+  // Compare our figures with what the bank printed. A field "matches" when any printed figure equals
+  // ours; it "differs" only when the bank printed exactly one unambiguous figure and ours is different.
+  function compareWithBankStated(stated, ours) {
+    const FIELDS = [
+      { key: 'opening', label: 'Opening Balance', money: true, signFree: true },
+      { key: 'closing', label: 'Closing Balance', money: true, signFree: true },
+      { key: 'totalDebit', label: 'Total Debits', money: true },
+      { key: 'totalCredit', label: 'Total Credits', money: true },
+      { key: 'debitCount', label: 'Debit Count', money: false },
+      { key: 'creditCount', label: 'Credit Count', money: false }
+    ];
+    const fields = [];
+    for (const f of FIELDS) {
+      const cands = (stated && stated[f.key]) || [];
+      const our = ours[f.key];
+      if (!cands.length || our === null || our === undefined) continue;
+      const eq = (v) => v === our || (f.signFree && Math.abs(v) === Math.abs(our));
+      const hit = cands.find(c => eq(c.value));
+      if (hit) {
+        fields.push({ key: f.key, label: f.label, money: f.money, ours: our, bank: hit.value, status: 'match' });
+        continue;
+      }
+      const strongVals = [...new Set(cands.filter(c => c.strong).map(c => c.value))];
+      if (strongVals.length === 1) {
+        fields.push({ key: f.key, label: f.label, money: f.money, ours: our, bank: strongVals[0], status: 'differs' });
+      }
+    }
+    const status = fields.some(f => f.status === 'differs') ? 'differs' : fields.length ? 'match' : 'none';
+    return { status, fields };
+  }
+
   function analyzeTransactions(rawInput, options = {}) {
     const rules = Object.assign({}, DEFAULT_RULES, options.rules || {});
     let normalized;
@@ -1567,7 +1659,8 @@
           maskedAccount: options.maskedAccount || null,
           holderName: options.holderName || null,
           openingBalancePaise: options.openingBalancePaise ?? null,
-          statedClosingBalancePaise: options.statedClosingBalancePaise ?? null
+          statedClosingBalancePaise: options.statedClosingBalancePaise ?? null,
+          rawText: options.rawText || ''
         };
       } else {
         normalized = normalizeObjectRows(rawInput, options);
@@ -1752,6 +1845,7 @@
           const expectedStep = prevBal + t.creditPaise - t.debitPaise;
           if (expectedStep !== t.balancePaise) {
             continuityMismatches.push({
+              index: i,
               date: t.date,
               description: t.description,
               expectedPaise: expectedStep,
@@ -1939,7 +2033,18 @@
     const periodStart = abb.periodStart || (validDated.length ? chronoTxns.find(t => t.date)?.date : null);
     const periodEnd = abb.periodEnd || (validDated.length ? [...chronoTxns].reverse().find(t => t.date)?.date : null);
 
+    const bankCheck = compareWithBankStated(extractBankStatedFigures(normalized.rawText || options.rawText || ''), {
+      opening: openingBalancePaise,
+      closing: statementClosingPaise,
+      totalDebit: totalDebitPaise,
+      totalCredit: totalCreditPaise,
+      debitCount,
+      creditCount
+    });
+
     return {
+      bankCheck,
+      rawText: normalized.rawText || options.rawText || '',
       metadata: {
         bankName: normalized.bankName || 'Indian Bank Statement',
         maskedAccount: normalized.maskedAccount || null,
@@ -2183,6 +2288,8 @@
     _pdf: { buildPdfLines, findHeaderCandidates, buildMatrixFromHeader },
     parseUnstructuredTextLines,
     detectReturnTransaction,
-    analyzeTransactions
+    analyzeTransactions,
+    extractBankStatedFigures,
+    compareWithBankStated
   };
 });

@@ -268,7 +268,9 @@
     const list = cachedUploads.filter(u => {
       const hay = `${u.upload_code} ${u.file_name} ${u.bank_name || ''} ${u.customer_name || ''} ${u.customer_contact || ''}`.toLowerCase();
       if (q && !hay.includes(q)) return false;
-      if (st !== 'ALL' && u.analysis_status !== st && u.processing_status !== st) return false;
+      const reported = String(u.error_message || '').startsWith('[USER_REPORTED_PROBLEM]');
+      if (st === 'REPORTED') { if (!reported) return false; }
+      else if (st !== 'ALL' && u.analysis_status !== st && u.processing_status !== st) return false;
       const day = (u.created_at || '').slice(0, 10);
       if (dFrom && day < dFrom) return false;
       if (dTo && day > dTo) return false;
@@ -304,6 +306,7 @@
           </td>
           <td class="small text-muted">${fmtDateTime(u.created_at)}</td>
           <td>
+            ${String(u.error_message || '').startsWith('[USER_REPORTED_PROBLEM]') ? '<span class="badge bg-danger mb-1"><i class="bi bi-flag-fill me-1"></i>Problem reported</span><br>' : ''}
             ${renderStatusBadge(u.analysis_status)}
             <div class="mt-1 small text-muted">Recon: ${esc(u.reconciliation_status || 'n/a')}</div>
           </td>

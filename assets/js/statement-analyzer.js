@@ -23,6 +23,10 @@
   let pendingPdfBytes = null;
   let pendingPdfMeta = null;
 
+  // The statement file currently on screen (kept in memory only, for an optional "Report a problem")
+  let currentSourceFile = null;
+  let editingRid = null;
+
   document.addEventListener('DOMContentLoaded', () => {
     initDropZone();
     initSampleDataTrigger();
@@ -30,6 +34,8 @@
     initDateRangeControls();
     initPdfPasswordPrompt();
     initHomepagePreviewCharts();
+    initTxnEditor();
+    initReportProblem();
   });
 
   function initHomepagePreviewCharts() {
@@ -181,6 +187,7 @@
       return;
     }
 
+    currentSourceFile = file;
     setProcessingProgress(true, `Reading ${file.name}...`, 'Extracting rows locally in browser memory', 20);
 
     try {
@@ -439,7 +446,8 @@
             SRS Financial Solutions never fabricates transactions or guesses missing numbers when a file cannot be reliably parsed.
             For best accuracy, upload the original netbanking PDF, CSV, or Excel (.xlsx/.xls) export.
           </p>
-          <div class="text-end">
+          <div class="d-flex justify-content-end gap-2">
+            ${currentSourceFile ? '<button type="button" class="btn btn-outline-danger btn-sm" data-bs-dismiss="modal" onclick="openReportProblem()"><i class="fa-solid fa-flag me-1"></i> Send this file to SRS to fix</button>' : ''}
             <button type="button" class="btn btn-dark btn-sm" data-bs-dismiss="modal">Close</button>
           </div>
         `
@@ -475,6 +483,9 @@
 
   async function finalizeStatementAnalysis(report, ctx) {
     setProcessingProgress(true, 'Running financial calculations & reconciliation...', 'Computing ABB, ACH, ECS, Return checks & Cash Flow Stability', 95);
+    currentSourceFile = ctx.isSample ? null : (ctx.file || currentSourceFile);
+    // Stable row ids so a corrected row can be found again after re-analysis / date filtering
+    (report.transactions || []).forEach((t, k) => { t._rid = k; });
     currentReport = report;
     currentReport._sourceMeta = {
       fileName: ctx.file?.name || ctx.sampleName || 'Sample Statement',
@@ -487,6 +498,8 @@
       metadata: { ...report.metadata },
       openingBalancePaise: report.reconciliation.openingBalancePaise,
       statementClosingPaise: report.reconciliation.statementClosingPaise,
+      openingSource: report.reconciliation.openingSource,
+      rawText: report.rawText || '',
       sourceMeta: { ...currentReport._sourceMeta }
     };
 
@@ -623,6 +636,10 @@
 
     // Reconciliation Section
     renderReconciliation(report.reconciliation, report.metadata);
+    renderBankCheck(report.bankCheck);
+    renderMismatchReview(report);
+    const reportBtn = document.getElementById('btnReportProblem');
+    if (reportBtn) reportBtn.classList.toggle('d-none', !currentSourceFile);
 
     // Cash Flow Stability Section
     renderCashFlowStability(report.cashFlowStability, report.monthlySummary);
@@ -693,6 +710,299 @@
       }
     }
   }
+
+  /* ==========================================================================
+     1. CHECK AGAINST THE BANK'S OWN PRINTED TOTALS
+     ========================================================================== */
+  function renderBankCheck(check) {
+    const box = document.getElementById('bankCheckBox');
+    if (!box) return;
+    if (!check || !check.fields || !check.fields.length) {
+      box.classList.add('d-none');
+      box.innerHTML = '';
+      return;
+    }
+    const fmt = (f, v) => (f.money ? E.formatINR(v) : String(v));
+    const ok = check.status === 'match';
+    box.classList.remove('d-none');
+    box.innerHTML = `
+      <div class="border rounded-3 p-3 ${ok ? 'border-success bg-success-subtle' : 'border-danger bg-danger-subtle'}">
+        <div class="fw-bold small mb-2 ${ok ? 'text-success' : 'text-danger'}">
+          <i class="fa-solid ${ok ? 'fa-circle-check' : 'fa-circle-xmark'} me-1"></i>
+          ${ok ? 'Matches the totals printed by the bank on this statement' : 'Differs from the totals printed by the bank on this statement'}
+        </div>
+        <div class="table-responsive">
+          <table class="table table-sm mb-0 small bg-white rounded">
+            <thead class="table-light"><tr><th>Figure</th><th class="text-end">Our analysis</th><th class="text-end">Printed by bank</th><th class="text-center">Check</th></tr></thead>
+            <tbody>
+              ${check.fields.map(f => `
+                <tr>
+                  <td>${esc(f.label)}</td>
+                  <td class="text-end text-nowrap">${esc(fmt(f, f.ours))}</td>
+                  <td class="text-end text-nowrap">${esc(fmt(f, f.bank))}</td>
+                  <td class="text-center">${f.status === 'match'
+                    ? '<span class="text-success fw-bold"><i class="fa-solid fa-check"></i> Match</span>'
+                    : `<span class="text-danger fw-bold"><i class="fa-solid fa-xmark"></i> Diff ${esc(f.money ? E.formatINR(f.ours - f.bank) : String(f.ours - f.bank))}</span>`}</td>
+                </tr>`).join('')}
+            </tbody>
+          </table>
+        </div>
+      </div>`;
+  }
+
+  /* ==========================================================================
+     2. REVIEW & CORRECT ROWS
+     ========================================================================== */
+  function renderMismatchReview(report) {
+    const box = document.getElementById('mismatchReviewBox');
+    if (!box) return;
+    const mism = (report.metadata.continuityMismatches || []).filter(m => Number.isInteger(m.index));
+    if (!mism.length) {
+      box.classList.add('d-none');
+      box.innerHTML = '';
+      return;
+    }
+    const txns = report.transactions || [];
+    const shown = mism.slice(0, 25);
+    box.classList.remove('d-none');
+    box.innerHTML = `
+      <div class="border border-warning rounded-3 p-3 bg-warning-subtle">
+        <div class="fw-bold small mb-1 text-dark"><i class="fa-solid fa-list-check me-1"></i> ${mism.length} row(s) to review</div>
+        <div class="small text-muted mb-2">The balance on these rows does not follow from the previous row. Open each one, compare with your PDF and correct the amount, Dr/Cr or balance — or add a row that was missed.</div>
+        <div class="table-responsive">
+          <table class="table table-sm mb-0 small bg-white rounded align-middle">
+            <thead class="table-light"><tr><th>Date</th><th>Description</th><th class="text-end">Debit</th><th class="text-end">Credit</th><th class="text-end">Balance</th><th class="text-end">Expected balance</th><th></th></tr></thead>
+            <tbody>
+              ${shown.map(m => {
+                const t = txns[m.index] || {};
+                return `<tr>
+                  <td class="text-nowrap">${esc(t.date || '—')}</td>
+                  <td>${esc(String(t.description || '').slice(0, 60))}</td>
+                  <td class="text-end text-nowrap">${t.debitPaise > 0 ? esc(E.formatINR(t.debitPaise)) : '—'}</td>
+                  <td class="text-end text-nowrap">${t.creditPaise > 0 ? esc(E.formatINR(t.creditPaise)) : '—'}</td>
+                  <td class="text-end text-nowrap">${esc(E.formatINR(m.actualPaise))}</td>
+                  <td class="text-end text-nowrap text-danger">${esc(E.formatINR(m.expectedPaise))}</td>
+                  <td class="text-end">${t._rid !== undefined ? `<button type="button" class="btn btn-sm btn-outline-primary py-0" onclick="openTxnEditor(${Number(t._rid)})"><i class="fa-solid fa-pen-to-square me-1"></i>Fix</button>` : ''}</td>
+                </tr>`;
+              }).join('')}
+            </tbody>
+          </table>
+        </div>
+        ${mism.length > shown.length ? `<div class="small text-muted mt-2">Showing first ${shown.length} of ${mism.length}. Fixing one row often fixes the rows after it.</div>` : ''}
+      </div>`;
+  }
+
+  function rupeesInputToPaise(raw, allowNegative) {
+    const s = String(raw || '').replace(/[₹,\s]/g, '').trim();
+    if (!s) return { ok: true, value: null };
+    if (!/^-?\d+(\.\d{1,2})?$/.test(s)) return { ok: false };
+    const v = E.parseAmountToPaise(s);
+    if (v === null || (!allowNegative && v < 0)) return { ok: false };
+    return { ok: true, value: v };
+  }
+
+  function paiseToInput(p) {
+    if (p === null || p === undefined) return '';
+    return (p / 100).toFixed(2);
+  }
+
+  function initTxnEditor() {
+    const form = document.getElementById('txnEditForm');
+    if (!form) return;
+    form.addEventListener('submit', (e) => {
+      e.preventDefault();
+      saveTxnEdit();
+    });
+    document.getElementById('txnEditDeleteBtn')?.addEventListener('click', () => {
+      if (!confirm('Remove this row from the analysis? (Your PDF is not changed.)')) return;
+      applyTxnChange((list, idx) => { list.splice(idx, 1); }, 'Row removed — analysis recalculated.');
+    });
+    document.getElementById('txnEditInsertBtn')?.addEventListener('click', () => {
+      const vals = readTxnEditForm(true);
+      if (!vals) return;
+      applyTxnChange((list, idx) => {
+        const base = list[idx];
+        const nextRid = list.reduce((mx, t) => Math.max(mx, t._rid ?? -1), -1) + 1;
+        list.splice(idx + 1, 0, {
+          _rid: nextRid,
+          date: vals.date || base.date,
+          rawDate: vals.date || base.date,
+          valueDate: null,
+          description: vals.description || 'Row added manually',
+          reference: null,
+          debitPaise: vals.debitPaise || 0,
+          creditPaise: vals.creditPaise || 0,
+          rawAmountPaise: null,
+          lowConfidenceAmount: false,
+          balancePaise: vals.balancePaise,
+          userEdited: true
+        });
+      }, 'Row added — analysis recalculated.', true);
+    });
+  }
+
+  window.openTxnEditor = function (rid) {
+    if (!fullReportSnapshot) return;
+    const list = fullReportSnapshot.transactions;
+    const idx = list.findIndex(t => t._rid === rid);
+    if (idx === -1) return;
+    const t = list[idx];
+    editingRid = rid;
+    const prevBal = [...list.slice(0, idx)].reverse().find(x => x.balancePaise !== null && x.balancePaise !== undefined);
+    const setVal = (id, v) => { const el = document.getElementById(id); if (el) el.value = v; };
+    setVal('txnEditDate', t.date || '');
+    setVal('txnEditDesc', t.description || '');
+    setVal('txnEditDebit', t.debitPaise > 0 ? paiseToInput(t.debitPaise) : '');
+    setVal('txnEditCredit', t.creditPaise > 0 ? paiseToInput(t.creditPaise) : '');
+    setVal('txnEditBalance', paiseToInput(t.balancePaise));
+    const ctxEl = document.getElementById('txnEditContext');
+    if (ctxEl) {
+      ctxEl.innerHTML = prevBal
+        ? `<span class="text-muted">Balance on the previous row:</span> <strong>${esc(E.formatINR(prevBal.balancePaise))}</strong> <span class="text-muted">(${esc(prevBal.date || '')})</span>`
+        : '<span class="text-muted">This is the first row with a balance.</span>';
+    }
+    const errEl = document.getElementById('txnEditError');
+    if (errEl) errEl.classList.add('d-none');
+    const modalEl = document.getElementById('txnEditModal');
+    if (modalEl && typeof bootstrap !== 'undefined') bootstrap.Modal.getOrCreateInstance(modalEl).show();
+  };
+
+  function readTxnEditForm(forInsert = false) {
+    const errEl = document.getElementById('txnEditError');
+    const fail = (msg) => {
+      if (errEl) { errEl.textContent = msg; errEl.classList.remove('d-none'); }
+      return null;
+    };
+    const date = document.getElementById('txnEditDate')?.value || null;
+    const description = (document.getElementById('txnEditDesc')?.value || '').trim();
+    const dr = rupeesInputToPaise(document.getElementById('txnEditDebit')?.value, false);
+    const cr = rupeesInputToPaise(document.getElementById('txnEditCredit')?.value, false);
+    const bal = rupeesInputToPaise(document.getElementById('txnEditBalance')?.value, true);
+    if (!dr.ok || !cr.ok || !bal.ok) return fail('Enter amounts as plain numbers, e.g. 12500.50 (use a minus sign only for an overdraft balance).');
+    if ((dr.value || 0) > 0 && (cr.value || 0) > 0) return fail('A row is either a debit or a credit — fill only one of the two.');
+    if (forInsert && !(dr.value > 0) && !(cr.value > 0)) return fail('To add a missing row, enter its debit or credit amount (and balance if printed) in the form first.');
+    return { date, description, debitPaise: dr.value || 0, creditPaise: cr.value || 0, balancePaise: bal.value };
+  }
+
+  function saveTxnEdit() {
+    const vals = readTxnEditForm();
+    if (!vals) return;
+    applyTxnChange((list, idx) => {
+      const t = list[idx];
+      Object.assign(t, {
+        date: vals.date || t.date,
+        rawDate: vals.date || t.rawDate,
+        description: vals.description || t.description,
+        debitPaise: vals.debitPaise,
+        creditPaise: vals.creditPaise,
+        rawAmountPaise: null,
+        lowConfidenceAmount: false,
+        balancePaise: vals.balancePaise,
+        userEdited: true
+      });
+    }, 'Row corrected — analysis recalculated.');
+  }
+
+  // Apply a change to the full transaction list, then re-run the whole analysis
+  function applyTxnChange(mutator, message) {
+    if (!fullReportSnapshot || editingRid === null) return;
+    const list = fullReportSnapshot.transactions.map(t => ({ ...t }));
+    const idx = list.findIndex(t => t._rid === editingRid);
+    if (idx === -1) return;
+    mutator(list, idx);
+
+    const report = E.analyzeTransactions(list, {
+      bankName: fullReportSnapshot.metadata.bankName,
+      maskedAccount: fullReportSnapshot.metadata.maskedAccount,
+      holderName: fullReportSnapshot.metadata.holderName,
+      openingBalancePaise: fullReportSnapshot.openingSource === 'statement_header' ? fullReportSnapshot.openingBalancePaise : null,
+      statedClosingBalancePaise: null,
+      rawText: fullReportSnapshot.rawText,
+      deduplicateExact: false
+    });
+    report._sourceMeta = fullReportSnapshot.sourceMeta;
+    currentReport = report;
+    fullReportSnapshot = {
+      ...fullReportSnapshot,
+      transactions: (report.transactions || []).slice(),
+      metadata: { ...report.metadata },
+      openingBalancePaise: report.reconciliation.openingBalancePaise,
+      statementClosingPaise: report.reconciliation.statementClosingPaise,
+      openingSource: report.reconciliation.openingSource
+    };
+    syncDateRangeInputs(report.metadata.periodStart, report.metadata.periodEnd, true);
+    const keepPage = currentPage;
+    renderDashboard(report, fullReportSnapshot.sourceMeta);
+    currentPage = Math.min(keepPage, Math.max(1, Math.ceil(filteredTransactions.length / itemsPerPage)));
+    renderTransactionTable();
+
+    const modalEl = document.getElementById('txnEditModal');
+    if (modalEl && typeof bootstrap !== 'undefined') bootstrap.Modal.getInstance(modalEl)?.hide();
+    editingRid = null;
+    const left = report.metadata.continuityMismatches.length;
+    showToast(`${message} ${left ? left + ' row(s) still to review.' : 'Every balance now follows correctly.'}`, left ? 'info' : 'success');
+  }
+
+  /* ==========================================================================
+     3. REPORT A PROBLEM (send the file to the admin team with consent)
+     ========================================================================== */
+  function initReportProblem() {
+    document.getElementById('btnReportProblem')?.addEventListener('click', () => window.openReportProblem());
+    const form = document.getElementById('reportProblemForm');
+    if (!form) return;
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const errEl = document.getElementById('reportProblemError');
+      const showErr = (msg) => { if (errEl) { errEl.textContent = msg; errEl.classList.remove('d-none'); } };
+      if (errEl) errEl.classList.add('d-none');
+      if (!currentSourceFile) return showErr('No statement file is loaded.');
+      if (!document.getElementById('reportProblemConsent')?.checked) return showErr('Please tick the consent box to send the file.');
+      if (!window.SRSSupabase || !window.SRSSupabase.isConfigured()) {
+        return showErr('Online reporting is not available right now. Please share the file with us on WhatsApp instead.');
+      }
+      const btn = document.getElementById('reportProblemSubmit');
+      if (btn) btn.disabled = true;
+      try {
+        const r = currentReport;
+        const summary = r ? [
+          `recon=${r.reconciliation.status}`,
+          `rows=${r.summary.totalTransactions}`,
+          `review=${r.metadata.continuityMismatches.length}`,
+          `bankCheck=${r.bankCheck ? r.bankCheck.status : 'none'}`
+        ].join(', ') : 'extraction failed';
+        await window.SRSSupabase.reportStatementProblem({
+          file: currentSourceFile,
+          note: (document.getElementById('reportProblemNote')?.value || '').trim(),
+          customerName: (document.getElementById('reportProblemName')?.value || '').trim(),
+          customerContact: (document.getElementById('reportProblemContact')?.value || '').trim(),
+          summary,
+          bankName: r?.metadata?.bankName || null,
+          periodStart: r?.metadata?.periodStart || null,
+          periodEnd: r?.metadata?.periodEnd || null,
+          reconciliationStatus: r?.reconciliation?.status || 'unavailable'
+        });
+        const modalEl = document.getElementById('reportProblemModal');
+        if (modalEl && typeof bootstrap !== 'undefined') bootstrap.Modal.getInstance(modalEl)?.hide();
+        showToast('Thank you — the statement was sent to the SRS team for review.', 'success');
+      } catch (err) {
+        showErr(err?.message || 'Could not send the report. Please try again.');
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    });
+  }
+
+  window.openReportProblem = function () {
+    if (!currentSourceFile) return;
+    const nameEl = document.getElementById('reportProblemFileName');
+    if (nameEl) nameEl.textContent = currentSourceFile.name;
+    const consent = document.getElementById('reportProblemConsent');
+    if (consent) consent.checked = false;
+    const errEl = document.getElementById('reportProblemError');
+    if (errEl) errEl.classList.add('d-none');
+    const modalEl = document.getElementById('reportProblemModal');
+    if (modalEl && typeof bootstrap !== 'undefined') bootstrap.Modal.getOrCreateInstance(modalEl).show();
+  };
 
   function renderCashFlowStability(cf, monthlySummary) {
     setText('cfAvgMonthlyCredit', E.formatINR(cf.avgMonthlyCreditPaise));
@@ -1048,7 +1358,7 @@
     }
 
     if (!paginated.length) {
-      tbody.innerHTML = '<tr><td colspan="7" class="text-center py-4 text-muted">No matching transactions found.</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="8" class="text-center py-4 text-muted">No matching transactions found.</td></tr>';
       if (paginationEl) paginationEl.innerHTML = '';
       return;
     }
@@ -1062,6 +1372,7 @@
         <td class="text-end fw-bold ${t.debitPaise > 0 ? 'text-danger' : 'text-muted'} text-nowrap">${t.debitPaise > 0 ? '- ' + esc(E.formatINR(t.debitPaise)) : '—'}</td>
         <td class="text-end fw-bold ${t.creditPaise > 0 ? 'text-success' : 'text-muted'} text-nowrap">${t.creditPaise > 0 ? '+ ' + esc(E.formatINR(t.creditPaise)) : '—'}</td>
         <td class="text-end text-muted small text-nowrap">${t.balancePaise !== null ? esc(E.formatINR(t.balancePaise)) : '—'}</td>
+        <td class="text-center">${t._rid !== undefined ? `<button type="button" class="btn btn-sm btn-link p-0 text-secondary" title="Correct this row" onclick="openTxnEditor(${Number(t._rid)})"><i class="fa-solid fa-pen-to-square"></i>${t.userEdited ? ' <i class="fa-solid fa-circle-check text-success small" title="Corrected by you"></i>' : ''}</button>` : ''}</td>
       </tr>
     `).join('');
 

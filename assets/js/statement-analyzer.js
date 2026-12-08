@@ -369,46 +369,10 @@
     });
   }
 
-  // Run both the column-table reconstruction and the line-based parser, keep whichever
-  // produces the more complete & self-consistent (running-balance verified) transaction list.
+  // Try every plausible reading of the PDF (each header layout + line parser) and keep the one
+  // whose amounts agree best with the printed running balance.
   function pickBestNormalization(pagesItems, fileName) {
-    const candidates = [];
-    try {
-      const tablePdf = E.parsePdfTextItemsToMatrix(pagesItems);
-      candidates.push(E.normalizeMatrixToTransactions(tablePdf.matrix, { fileName }));
-      if (tablePdf.rawText) {
-        const linePdf = E.parseUnstructuredTextLines(tablePdf.rawText);
-        candidates.push(E.normalizeMatrixToTransactions(linePdf.matrix, { fileName }));
-      }
-    } catch (_) { /* fall through to whichever candidate succeeded */ }
-    if (!candidates.length) return { transactions: [], warnings: ['No text could be read from this PDF.'] };
-    return candidates.reduce((best, cur) => (scoreNormalization(cur) > scoreNormalization(best) ? cur : best));
-  }
-
-  function scoreNormalization(norm) {
-    const txns = norm.transactions || [];
-    let score = 0;
-    let prev = null;
-    for (const t of txns) {
-      const amt = t.debitPaise || t.creditPaise || t.rawAmountPaise || 0;
-      if (amt > 0 && t.date) score += 2;
-      if (t.balancePaise !== null && t.balancePaise !== undefined) {
-        if (prev !== null && amt > 0 && Math.abs(t.balancePaise - prev) === amt) score += 3;
-        prev = t.balancePaise;
-      }
-    }
-    // Reverse-ordered statements chain in the other direction
-    let revScore = 0;
-    prev = null;
-    for (let i = txns.length - 1; i >= 0; i--) {
-      const t = txns[i];
-      const amt = t.debitPaise || t.creditPaise || t.rawAmountPaise || 0;
-      if (t.balancePaise !== null && t.balancePaise !== undefined) {
-        if (prev !== null && amt > 0 && Math.abs(t.balancePaise - prev) === amt) revScore += 3;
-        prev = t.balancePaise;
-      }
-    }
-    return score + revScore;
+    return E.extractBestFromPdfItems(pagesItems, { fileName });
   }
 
   /* ==========================================================================

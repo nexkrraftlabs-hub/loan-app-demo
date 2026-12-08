@@ -257,3 +257,25 @@ test('PDF text without a detectable table header falls back to line parsing with
   assert.equal(paiseToRupees(r.summary.totalDebitPaise), 1250);
   assert.equal(r.reconciliation.status, 'matched');
 });
+
+test('PDF extraction ignores a decoy summary header and re-joins per-glyph text', () => {
+  const glyphLine = (y, parts) => parts.flatMap(([x, s, right]) => {
+    const w = 3.5;
+    let cx = right ? x - s.length * w : x;
+    return [...s].map(ch => { const it = { str: ch, x: cx, y, width: w, h: 7 }; cx += w; return it; });
+  });
+  const page = [
+    ...glyphLine(800, [[20, 'Statement Date'], [110, 'Opening Balance'], [200, 'Total Debit'], [290, 'Total Credit'], [380, 'Closing Balance']]),
+    ...glyphLine(790, [[20, '30/06/2025'], [110, '1,000.00'], [200, '300.00'], [290, '500.00'], [380, '1,200.00']]),
+    ...glyphLine(760, [[20, 'Date'], [70, 'Remarks'], [430, 'Withdrawals', true], [500, 'Deposits', true], [575, 'Balance', true]]),
+    ...glyphLine(748, [[20, '01/04/2025'], [70, 'UPI SWIGGY'], [430, '300.00', true], [575, '700.00', true]]),
+    ...glyphLine(736, [[20, '02/04/2025'], [70, 'NEFT CR SALARY'], [500, '500.00', true], [575, '1,200.00', true]])
+  ];
+  const norm = engine.extractBestFromPdfItems([page], {});
+  const r = analyzeTransactions(norm);
+  assert.equal(r.summary.totalTransactions, 2);
+  assert.equal(paiseToRupees(r.summary.totalDebitPaise), 300);
+  assert.equal(paiseToRupees(r.summary.totalCreditPaise), 500);
+  assert.equal(paiseToRupees(r.reconciliation.openingBalancePaise), 1000);
+  assert.equal(r.reconciliation.status, 'matched');
+});

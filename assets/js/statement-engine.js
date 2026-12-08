@@ -820,7 +820,22 @@
     return found.slice(0, 10);
   }
 
-  function buildMatrixFromHeader(allLines, cand) {
+  // Whole amounts or wrapped amount fragments ("1,50,000.", "00", ".00", "1,02,34,5", "67.89 Cr")
+  const NUMERIC_FRAG_RX = /^\(?-?(?:₹|Rs\.?)?\s?(?:[\d,]*[.,][\d.,]*|\d{1,4})\)?(?:\s?(?:cr|dr)\.?)?$/i;
+
+  const BAND_END_RX = /page\s*total|opening\s*bal(ance)?\s*:|closing\s*bal(ance)?\s*:|withdrawa?ls?\s*:|deposits?\s*:|legends?\s+used|end\s+of\s+statement|statement\s+summary|grand\s+total|^\s*total\b/i;
+
+  // Join fragments of a cell that wrapped onto several lines ("1,50,000." + "00", "05/Nov/20" + "25")
+  function smartJoin(a, b) {
+    if (!a) return b;
+    if (!b) return a;
+    if (/[\d.,\/-]$/.test(a) && /^[\d.,]/.test(b)) return a + b;
+    return a + ' ' + b;
+  }
+
+  // bandMode: every transaction is a tall row whose cells wrap over several physical lines;
+  // a new row starts only on a line that carries a full date in a date column.
+  function buildMatrixFromHeader(allLines, cand, bandMode = false) {
     const anchors = cand.anchors;
     const anchorMap = cand.map;
     const headerTextSigs = new Set();
@@ -828,6 +843,7 @@
 
     const moneyCols = ['debit', 'credit', 'amount', 'balance'].map(f => anchorMap[f]).filter(v => v !== undefined);
     const dateCols = ['date', 'valueDate'].map(f => anchorMap[f]).filter(v => v !== undefined);
+    const descCol = anchorMap.description;
     const mid = (a) => (a.x + a.rightX) / 2;
 
     function nearestAmong(cols, item) {
@@ -848,6 +864,17 @@
       return best;
     }
 
+    function regionByRight(item) {
+      const r = item.x + (item.width || item.str.length * 4);
+      let col = -1;
+      for (let c = 0; c < anchors.length; c++) {
+        if (anchors[c].x <= r - 1) col = c;
+      }
+      // Reject long tokens that start inside an earlier column (e.g. a reference number spilling over)
+      if (col > 0 && item.x < anchors[col - 1].x) return -1;
+      return col;
+    }
+
     function textColumn(item) {
       const itemL = item.x;
       const itemM = itemL + (item.width || item.str.length * 4) / 2;
@@ -865,6 +892,7 @@
     for (let i = 0; i < cand.idx; i++) matrix.push([allLines[i].text]);
     matrix.push(anchors.map(c => c.text));
 
+    let band = null;
     for (let i = cand.idx + cand.span; i < allLines.length; i++) {
       const line = allLines[i];
       const sig = line.text.toLowerCase().replace(/\s+/g, '');
@@ -877,25 +905,54 @@
 
       const row = new Array(anchors.length).fill('');
       let lastCol = -1;
+      let hasDateCell = false;
       line.items.forEach((item, pos) => {
         const str = item.str.trim();
+        if (bandMode && /^[-–—]+$/.test(str)) return; // empty-cell placeholder
         let col;
         if (/^\(?(cr|dr)\.?\)?$/i.test(str) && lastCol !== -1 && moneyCols.includes(lastCol) && row[lastCol] && !/(cr|dr)\.?\)?$/i.test(row[lastCol])) {
           col = lastCol; // Cr / Dr marker printed as a separate glyph run right after an amount
         } else if (/^\(?(cr|dr|c|d|debit|credit)\.?\)?$/i.test(str) && anchorMap.type !== undefined) {
           col = anchorMap.type;
+        } else if (moneyCols.length && NUMERIC_FRAG_RX.test(str) && moneyCols.includes(regionByRight(item))) {
+          // Numbers are right-aligned: the column whose span (left edge → next column) holds the right edge
+          col = regionByRight(item);
         } else if (PURE_MONEY_RX.test(str) && moneyCols.length) {
           col = nearestAmong(moneyCols, item);
-        } else if (PURE_DATE_RX.test(str) && dateCols.length && pos < 3) {
+        } else if (PURE_DATE_RX.test(str) && dateCols.length && pos < 3 && !bandMode &&
+                   (descCol === undefined || item.x < anchors[descCol].x - 2)) {
+          // A date token left of the narration column belongs to a date column (dates inside narration don't)
           col = nearestAmong(dateCols, item);
           if (row[col]) col = textColumn(item);
         } else {
           col = textColumn(item);
         }
-        row[col] = row[col] ? `${row[col]} ${str}` : str;
+        if (bandMode) {
+          row[col] = smartJoin(row[col], str);
+          if (dateCols.includes(col) && parseDateToISO(str) !== null) hasDateCell = true;
+        } else {
+          row[col] = row[col] ? `${row[col]} ${str}` : str;
+        }
         lastCol = col;
       });
-      matrix.push(row);
+      if (!bandMode) {
+        matrix.push(row);
+        continue;
+      }
+      if (!hasDateCell && BAND_END_RX.test(line.text)) {
+        // Page totals / legends / end-of-statement text must not be glued onto the last transaction
+        band = null;
+        continue;
+      }
+      if (hasDateCell) {
+        band = row;
+        matrix.push(band);
+      } else if (band) {
+        for (let c = 0; c < row.length; c++) {
+          if (!row[c]) continue;
+          band[c] = smartJoin(band[c], row[c]);
+        }
+      }
     }
     return matrix;
   }
@@ -913,7 +970,7 @@
     return {
       matrix: buildMatrixFromHeader(allLines, primary),
       rawText: fullText,
-      candidates: cands.map(c => buildMatrixFromHeader(allLines, c))
+      candidates: cands.flatMap(c => [buildMatrixFromHeader(allLines, c), buildMatrixFromHeader(allLines, c, true)])
     };
   }
 
@@ -941,7 +998,8 @@
     const best = f.match >= r.match ? f : r;
     let rows = 0;
     for (const t of txns) if (t.date && amtOf(t) > 0) rows++;
-    return rows * 2 + best.match * 3 - best.miss * 3 - best.missingAmt;
+    // Balance-verified rows dominate; unverifiable rows only break ties between balance-less readings
+    return best.match * 5 + rows - best.miss * 3 - best.missingAmt;
   }
 
   // Try every plausible reading of a PDF (each header layout + line parser) and keep the best one
@@ -1274,9 +1332,12 @@
   }
 
   function repairWithBalanceChain(seq, openingPaise) {
-    const res = { swapped: 0, inferred: 0, guessed: 0 };
+    const res = { swapped: 0, inferred: 0, guessed: 0, columnsInverted: false };
     let prev = openingPaise;
     let firstBalanceRow = true;
+    let agree = 0;
+    let disagree = 0;
+    const verified = new Set();
     for (const t of seq) {
       if (t.balancePaise === null || t.balancePaise === undefined) {
         if (prev !== null && t.rawAmountPaise === null) prev += t.creditPaise - t.debitPaise;
@@ -1286,6 +1347,12 @@
       if (prev !== null) {
         const d = t.balancePaise - prev;
         const net = t.creditPaise - t.debitPaise;
+        verified.add(t);
+        // Learn how this PDF's Debit / Credit columns really behave
+        if (t.rawAmountPaise === null && d !== 0 && (t.debitPaise > 0) !== (t.creditPaise > 0)) {
+          if (d === net) agree++;
+          else if (d === -net) disagree++;
+        }
         if (d !== net || t.rawAmountPaise !== null) {
           const candidates = [t.debitPaise, t.creditPaise, t.rawAmountPaise || 0].filter(a => a > 0);
           if (candidates.some(a => a === Math.abs(d)) && d !== 0) {
@@ -1301,6 +1368,21 @@
       }
       firstBalanceRow = false;
       prev = t.balancePaise;
+    }
+
+    // Columns labelled the wrong way round (balance rises on "Withdrawal" rows): apply the
+    // learnt meaning to rows the balance chain could not verify (e.g. the very first row)
+    if ((disagree >= 2 && agree === 0) || (disagree >= 3 && disagree > agree * 3)) {
+      res.columnsInverted = true;
+      for (const t of seq) {
+        if (verified.has(t) || t.rawAmountPaise !== null) continue;
+        if ((t.debitPaise > 0) !== (t.creditPaise > 0)) {
+          const dr = t.debitPaise;
+          t.debitPaise = t.creditPaise;
+          t.creditPaise = dr;
+          res.swapped++;
+        }
+      }
     }
 
     // Rows whose direction is still unknown (no balance chain available)
@@ -1394,7 +1476,9 @@
 
     // Use the running balance column to verify / repair Dr-Cr direction and recover missing amounts
     const repair = repairWithBalanceChain(chronoTxns, normalized.openingBalancePaise ?? null);
-    if (repair.swapped > 0) {
+    if (repair.columnsInverted) {
+      warnings.push('The Withdrawal / Deposit columns in this file move the running balance the opposite way to their labels — Debit / Credit have been taken from the balance movement.');
+    } else if (repair.swapped > 0) {
       warnings.push(`Auto-corrected Debit/Credit direction for ${repair.swapped} transaction(s) using the running balance.`);
     }
     if (repair.inferred > 0) {

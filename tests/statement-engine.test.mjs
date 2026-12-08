@@ -408,3 +408,41 @@ test('a row corrected by the user is kept as entered and re-analysed', () => {
   assert.equal(r.metadata.continuityMismatches.length, 1);
   assert.equal(r.metadata.continuityMismatches[0].index, r.transactions.indexOf(edited));
 });
+
+test('narration fragments in the date or reference cell are given back to the narration', () => {
+  const matrix = [
+    ['Date', 'Transaction Id', 'Remarks', 'Withdrawal', 'Deposit', 'Balance'],
+    ['', '', 'Opening Balance', '', '', '1,000.00'],
+    ['01-04-2025 xyz@okbank', 'T1001', 'UPI/111/TEST SHOP', '100.00', '', '900.00'],
+    ['02-04-2025', 'A123456 BY CASH', '', '', '500.00', '1,400.00'],
+    ['AB 03-04-2025', 'T1003', 'NEFT/SAMPLE CO', '', '50.00', '1,450.00'],
+    ['', '', 'Closing Balance', '', '', '1,450.00']
+  ];
+  const r = analyzeTransactions(normalizeMatrixToTransactions(matrix, {}));
+  assert.equal(r.summary.totalTransactions, 3);
+  assert.equal(r.reconciliation.status, 'matched');
+  assert.equal(paiseToRupees(r.reconciliation.openingBalancePaise), 1000);
+  const [a, b, c] = r.transactions;
+  assert.equal(a.date, '2025-04-01');
+  assert.match(a.description, /TEST SHOP xyz@okbank/);
+  assert.equal(b.description, 'BY CASH');
+  assert.equal(b.reference, 'A123456');
+  assert.equal(c.date, '2025-04-03');
+  assert.equal(r.metadata.warnings.filter(w => /Could not parse/.test(w)).length, 0);
+});
+
+test('bank name comes from the statement itself, not from UPI handles in narrations', () => {
+  const text = [
+    'Statement of account',
+    'Name SAMPLE PERSON',
+    'Address SAMPLE STREET',
+    'Customer ID 000',
+    'Period 01-04-2025 to 30-04-2025',
+    '01-04-2025 UPI/111/SHOP@oksbi 10.00 990.00',
+    'sbi/Pay',
+    'BRANCH ADDRESS MICR IFSC',
+    'SAMPLE MARKET 000000 BARB0SAMPLE',
+    'www.bankofbaroda.bank.in'
+  ].join('\n');
+  assert.equal(engine.detectBankName(text), 'Bank of Baroda');
+});

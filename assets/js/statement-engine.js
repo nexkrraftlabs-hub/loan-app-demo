@@ -242,7 +242,7 @@
     { name: 'Axis Bank', patterns: [/AXIS BANK/i, /\bUTIB0\w+/i] },
     { name: 'Kotak Mahindra Bank', patterns: [/KOTAK MAHINDRA/i, /\bKKBK0\w+/i] },
     { name: 'Punjab National Bank', patterns: [/PUNJAB NATIONAL BANK/i, /\bPNB\b/i, /\bPUNB0\w+/i] },
-    { name: 'Bank of Baroda', patterns: [/BANK OF BARODA/i, /\bBARB0\w+/i] },
+    { name: 'Bank of Baroda', patterns: [/BANK OF BARODA/i, /\bBARB0\w+/i, /\bbankofbaroda\b/i] },
     { name: 'Canara Bank', patterns: [/CANARA BANK/i, /\bCNRB0\w+/i] },
     { name: 'Union Bank of India', patterns: [/UNION BANK OF INDIA/i, /\bUBIN0\w+/i] },
     { name: 'Bank of India', patterns: [/\bBANK OF INDIA\b/i, /\bBKID0\w+/i] },
@@ -254,6 +254,14 @@
     { name: 'AU Small Finance Bank', patterns: [/AU SMALL FINANCE/i, /\bAUBL0\w+/i] },
     { name: 'Standard Chartered', patterns: [/STANDARD CHARTERED/i, /\bSCBL0\w+/i] }
   ];
+
+  // Lines naming a bank by full name, IFSC prefix or website (not bare acronyms, which occur in UPI handles)
+  function bankStrongHits(text, bankName) {
+    const bank = BANK_SIGNATURES.find(b => b.name === bankName);
+    if (!bank) return 0;
+    const strong = bank.patterns.filter(rx => !/^\\b[A-Z]{2,5}\\b$/.test(rx.source));
+    return String(text || '').split(/\r?\n/).filter(l => strong.some(rx => rx.test(l))).length;
+  }
 
   function detectBankName(text, fileName = '') {
     const headerSlice = String(text || '').split(/\r?\n/).slice(0, 5).join('\n').slice(0, 500);
@@ -271,7 +279,23 @@
         return bank.name;
       }
     }
-    // 3. Fallback to full statement text
+    // 3. The statement's own text outside transaction narrations (UPI / NEFT lines name other banks);
+    //    the bank mentioned on the most such lines wins
+    const ownLines = String(text || '').split(/\r?\n/).filter(l =>
+      !/^\s*\d{1,2}[-\/. ](?:\d{1,2}|[A-Za-z]{3,9})[-\/. ]\d{2,4}\b/.test(l) &&
+      !/\b(UPI|NEFT|IMPS|RTGS|NACH|ACH|ECS|MMT|TRF|TRANSFER|BY\s+CLG|TO\s+CLG)\b|@/i.test(l));
+    let bestBank = null;
+    let bestHits = 0;
+    for (const bank of BANK_SIGNATURES) {
+      // Bare acronyms (SBI, PNB) also appear inside UPI handles such as "@oksbi" — count only full names, IFSC codes and sites
+      const strong = bank.patterns.filter(rx => !/^\\b[A-Z]{2,5}\\b$/.test(rx.source));
+      const hits = ownLines.filter(l => strong.some(rx => rx.test(l))).length;
+      if (hits > bestHits) {
+        bestBank = bank.name;
+        bestHits = hits;
+      }
+    }
+    if (bestBank) return bestBank;
     const fullText = String(text || '');
     for (const bank of BANK_SIGNATURES) {
       if (bank.patterns.some(rx => rx.test(fullText))) {
@@ -481,8 +505,17 @@
 
       const rawDate = colMap.date !== undefined ? row[colMap.date] : null;
       const rawValDate = colMap.valueDate !== undefined ? row[colMap.valueDate] : null;
-      const rawDesc = colMap.description !== undefined ? String(row[colMap.description] || '').replace(/\s+/g, ' ').trim() : '';
-      const rawRef = colMap.reference !== undefined ? String(row[colMap.reference] || '').trim() : '';
+      let rawDesc = colMap.description !== undefined ? String(row[colMap.description] || '').replace(/\s+/g, ' ').trim() : '';
+      let rawRef = colMap.reference !== undefined ? String(row[colMap.reference] || '').trim() : '';
+      // A short narration printed right after the reference can arrive as one text piece in the
+      // reference column ("A123456 BY CASH") — split it back into reference + narration
+      if (!rawDesc && colMap.description !== undefined) {
+        const m = rawRef.match(/^([A-Za-z]*\d[\w\/-]*)\s+(\S.*)$/);
+        if (m) {
+          rawRef = m[1];
+          rawDesc = m[2].replace(/\s+/g, ' ').trim();
+        }
+      }
       const rawBal = colMap.balance !== undefined ? row[colMap.balance] : null;
 
       // Skip repeated header row
@@ -500,7 +533,8 @@
         if (transactions.length > 0) break;
         continue;
       }
-      const noiseType = isSummaryOrHeaderNoise(rawDesc, rowText);
+      // "Opening Balance" printed in an amount column (narration cell empty, no date) is still the opening line
+      const noiseType = isSummaryOrHeaderNoise(rawDesc || (!parseDateToISO(rawDate, preferMDY) ? rowText.replace(/\s+/g, ' ').trim() : ''), rowText);
       const balPaise = parseBalanceWithDrCr(rawBal);
 
       if (noiseType === 'opening_balance') {
@@ -527,6 +561,20 @@
       }
 
       let isoDate = parseDateToISO(rawDate, preferMDY);
+      // A wrapped narration fragment can land in the date cell ("01-04-2025 xyz@okbank", "01-04-20251234-567"):
+      // read the leading date and give the rest back to the narration
+      if (!isoDate && rawDate) {
+        const cell = String(rawDate).trim();
+        const DATE_PART = String.raw`\d{1,2}[-\/. ](?:\d{1,2}|[A-Za-z]{3,9})[-\/. ,]*(?:\d{4}|\d{2}(?!\d))`;
+        const lead = cell.match(new RegExp(`^(${DATE_PART})\\s*(\\S.*)$`));      // "01-04-2025 xyz@okbank"
+        const trail = cell.match(new RegExp(`^(\\S.{0,20}?)\\s+(${DATE_PART})$`)); // "AB 03-04-2025"
+        const split = lead ? { date: lead[1], extra: lead[2] } : trail ? { date: trail[2], extra: trail[1] } : null;
+        const parsed = split ? parseDateToISO(split.date, preferMDY) : null;
+        if (parsed) {
+          isoDate = parsed;
+          rawDesc = `${rawDesc} ${split.extra}`.replace(/\s+/g, ' ').trim();
+        }
+      }
       const isoValueDate = parseDateToISO(rawValDate, preferMDY);
 
       let debitPaise = 0;
@@ -859,6 +907,8 @@
   const DATE_HEAD_RX = /^\d{1,2}[-/. ](?:[A-Za-z]{3,9}|\d{1,2})[-/. ,]*$/;
 
   // Lines inside the table that carry figures but are not transactions
+  // Sections printed after the transaction table — the table ends there (until a header repeats)
+  const TABLE_END_RX = /^\s*(abbreviations?\b|account\s+related\s+other\s+information|nominee\s+details|important\s+(messages?|information)\s+for\s+you|\**\s*end\s+of\s+(the\s+)?statement\b)/i;
   const NON_TXN_LINE_RX = /^\s*(brought|carried)\s+forward\b|^\s*(b\/f|c\/f)\b|\b(dr|debit)\.?\s*count\s*:?\s*\d+.*\b(cr|credit)\.?\s*count\b/i;
 
   const BAND_END_RX = /page\s*total|opening\s*bal(ance)?\s*:|closing\s*bal(ance)?\s*:|withdrawa?ls?\s*:|deposits?\s*:|legends?\s+used|end\s+of\s+statement|statement\s+summary|grand\s+total|^\s*total\b/i;
@@ -971,9 +1021,19 @@
     }
 
     let band = null;
+    let endedOnPage = null;
     for (let i = cand.idx + cand.span; i < allLines.length; i++) {
       const line = allLines[i];
       if (pageTableStart.has(line.page) && i < pageTableStart.get(line.page)) continue;
+      if (TABLE_END_RX.test(line.text)) {
+        endedOnPage = line.page;
+        band = null;
+        continue;
+      }
+      if (endedOnPage !== null) {
+        if (pageTableStart.get(line.page) === i) endedOnPage = null; // a new table starts on this page
+        else continue;
+      }
       anchors = pageAnchors.get(line.page) || cand.anchors;
       if (line.boiler) continue;
       if (isRepeatedHeader(line)) continue; // repeated header on later pages
@@ -1030,7 +1090,11 @@
         continue;
       }
       if (centerMode) {
-        if (hasDateCell || !BAND_END_RX.test(line.text)) parsedLines.push({ row, hasDateCell, page: line.page, y: line.y });
+        const balMark = !hasDateCell && /^\s*(opening|closing)\s+balance\b/i.test(line.text);
+        if (hasDateCell || balMark || !BAND_END_RX.test(line.text)) {
+          parsedLines.push({ row, hasDateCell, page: line.page, y: line.y, idx: parsedLines.length,
+            standalone: balMark ? (/^\s*opening/i.test(line.text) ? 'open' : 'close') : null });
+        }
         continue;
       }
       if (!hasDateCell && BAND_END_RX.test(line.text)) {
@@ -1052,8 +1116,12 @@
       const groups = new Map(); // date line → member lines
       const dateLines = parsedLines.filter(p => p.hasDateCell);
       for (const d of dateLines) groups.set(d, [d]);
+      // Opening / closing balance lines are rows of their own; text below a closing line is footer
+      const marks = parsedLines.filter(p => p.standalone);
+      const outsideTable = (p) => marks.some(mk => mk.page === p.page &&
+        ((mk.standalone === 'close' && p.y < mk.y) || (mk.standalone === 'open' && p.y > mk.y)));
       for (const p of parsedLines) {
-        if (p.hasDateCell) continue;
+        if (p.hasDateCell || p.standalone || outsideTable(p)) continue;
         let best = null;
         for (const d of dateLines) {
           if (d.page !== p.page) continue;
@@ -1061,7 +1129,12 @@
         }
         if (best) groups.get(best).push(p);
       }
-      for (const d of dateLines) {
+      const ordered = [...dateLines, ...marks].sort((a, b) => a.idx - b.idx);
+      for (const d of ordered) {
+        if (d.standalone) {
+          matrix.push(d.row.slice());
+          continue;
+        }
         const members = groups.get(d).sort((a, b) => b.y - a.y); // top to bottom
         const out = new Array(anchors.length).fill('');
         for (const m of members) {
@@ -1132,21 +1205,36 @@
     } catch (_) { /* fall through */ }
     if (!rawText) rawText = buildPdfLines(pagesItems).fullText;
     try {
-      candidates.push(normalizeMatrixToTransactions(parseUnstructuredTextLines(rawText).matrix, contextMeta));
+      const lineParsed = normalizeMatrixToTransactions(parseUnstructuredTextLines(rawText).matrix, contextMeta);
+      lineParsed._lineParser = true;
+      candidates.push(lineParsed);
     } catch (_) { /* skip */ }
     if (!candidates.length) {
       return { transactions: [], warnings: ['No text could be read from this PDF.'], openingBalancePaise: null, statedClosingBalancePaise: null, rawText };
     }
+    // Among equally good readings, prefer the one that keeps each row's narration
+    const noDescCount = (n) => (n.transactions || []).filter(t => !t.description || /No Description/i.test(t.description)).length;
     let best = candidates[0];
     let bestScore = scoreNormalization(best);
+    let bestNoDesc = noDescCount(best);
     for (const c of candidates.slice(1)) {
       const s = scoreNormalization(c);
-      if (s > bestScore) {
+      const nd = noDescCount(c);
+      // (the line parser cannot see columns, so it only wins on a strictly better score)
+      if (s > bestScore || (s === bestScore && nd < bestNoDesc && !c._lineParser)) {
         best = c;
         bestScore = s;
+        bestNoDesc = nd;
       }
     }
     best.rawText = rawText;
+    // The table text alone can miss the bank's own name / IFSC (often printed only in a footer);
+    // the whole page text, read with narrations excluded, is the better witness
+    // — used only when the name found in the table has no full-name / IFSC / website evidence at all
+    if (!contextMeta.bankName && rawText && bankStrongHits(rawText, best.bankName) === 0) {
+      const fromPage = detectBankName(rawText, contextMeta.fileName || '');
+      if (fromPage !== 'Indian Bank Statement' && bankStrongHits(rawText, fromPage) > 0) best.bankName = fromPage;
+    }
     return best;
   }
 

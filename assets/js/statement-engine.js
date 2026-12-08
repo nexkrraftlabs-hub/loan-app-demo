@@ -908,8 +908,16 @@
       let hasDateCell = false;
       line.items.forEach((item, pos) => {
         const str = item.str.trim();
-        if (bandMode && /^[-–—]+$/.test(str)) return; // empty-cell placeholder
         let col;
+        if (bandMode && /^[-–—]+$/.test(str)) {
+          // A lone "-" in the Balance column is the sign of a negative (overdraft / cash-credit)
+          // balance whose digits wrapped onto the next line; elsewhere it marks an empty cell.
+          if (str === '-' && anchorMap.balance !== undefined && regionByRight(item) === anchorMap.balance && !row[anchorMap.balance]) {
+            row[anchorMap.balance] = '-';
+            lastCol = anchorMap.balance;
+          }
+          return;
+        }
         if (/^\(?(cr|dr)\.?\)?$/i.test(str) && lastCol !== -1 && moneyCols.includes(lastCol) && row[lastCol] && !/(cr|dr)\.?\)?$/i.test(row[lastCol])) {
           col = lastCol; // Cr / Dr marker printed as a separate glyph run right after an amount
         } else if (/^\(?(cr|dr|c|d|debit|credit)\.?\)?$/i.test(str) && anchorMap.type !== undefined) {
@@ -1729,6 +1737,10 @@
     } else if (statedFooter !== null) {
       statementClosingPaise = statedFooter;
       closingSource = 'statement_footer';
+    }
+
+    if (openingBalancePaise !== null && statementClosingPaise !== null && openingBalancePaise < 0 && statementClosingPaise < 0) {
+      warnings.push('Balances are negative throughout — this looks like an overdraft / cash-credit (OD/CC) account, so the balance shown is the amount owed to the bank (Dr).');
     }
 
     const expectedClosingPaise = openingBalancePaise !== null

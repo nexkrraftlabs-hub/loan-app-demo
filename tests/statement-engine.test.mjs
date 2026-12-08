@@ -280,34 +280,37 @@ test('PDF extraction ignores a decoy summary header and re-joins per-glyph text'
   assert.equal(r.reconciliation.status, 'matched');
 });
 
-test('PDF rows whose cells wrap over several lines (detailed-statement layout) are rebuilt and reconcile', () => {
+test('PDF rows whose cells wrap over several lines (OD/CC detailed statement, wrapped minus sign) are rebuilt and reconcile', () => {
   const it = (y, x, str) => ({ str, x, y, width: str.length * 4.2, h: 7 });
   const R = (y, r, str) => it(y, r - str.length * 4.2, str);
   const page = [
     it(545, 94, 'Sl'), it(545, 112, 'Tran'), it(545, 175, 'Transaction'), it(545, 334, 'Transaction'),
     it(545, 397, 'Withdra'), it(545, 436, 'Deposit'), it(545, 473, 'Balance'),
     it(537, 92, 'No'), it(537, 118, 'Id'), it(537, 188, 'Date'), it(537, 340, 'Remarks'), it(537, 397, 'wal (Dr)'), it(537, 443, '(Cr)'),
-    // Row 1: debit printed under "Deposit" (labels inverted vs balance movement), amount & balance wrap
+    // Overdraft account: balance is negative and its "-" sign sits alone on the first line of the row.
+    // Row 1: deposit (reduces the overdraft); amount & balance wrap
     it(518, 90, '1'), it(518, 109, 'S1001'), it(518, 175, '05/Nov/2025'), it(518, 322, 'NEFT-'), R(518, 467, '7,00,000.'), it(518, 502, '-'),
     it(511, 109, '0001'), it(511, 322, 'ABCD0000000001'), R(511, 467, '00'), R(511, 512, '1,13,50,0'),
     it(504, 322, 'ON 05.11.2025'), R(504, 512, '00.25'),
-    // Row 2: credit printed under "Withdrawal"
+    // Row 2: withdrawal (increases the overdraft)
     it(472, 90, '2'), it(472, 109, 'S1002'), it(472, 175, '05/Nov/2025'), it(472, 322, 'NEFT/XYZ'), R(472, 429, '2,40,500.'), it(472, 502, '-'),
     it(465, 322, 'SAMPLE FOODS'), R(465, 429, '00'), R(465, 512, '1,15,90,5'),
     it(458, 322, 'LIMITED'), R(458, 512, '00.25'),
-    // Row 3: another debit
+    // Row 3: another deposit
     it(440, 90, '3'), it(440, 109, 'S1003'), it(440, 175, '06/Nov/2025'), it(440, 322, 'NEFT-'), R(440, 467, '12,00,000'), it(440, 502, '-'),
     it(433, 322, 'TEST TRADERS'), R(433, 467, '.00'), R(433, 512, '1,03,90,5'),
     R(426, 512, '00.25'),
     // Footer that must not merge into row 3
-    it(400, 90, 'Page Total Opening Bal: 1,20,50,000.25 Withdrawls: 2,40,500.00 Deposits: 19,00,000.00'),
+    it(400, 90, 'Page Total Opening Bal: -1,20,50,000.25 Withdrawls: 2,40,500.00 Deposits: 19,00,000.00'),
     it(390, 90, '----------End Of Statement----------')
   ];
   const r = analyzeTransactions(engine.extractBestFromPdfItems([page], {}));
   assert.equal(r.summary.totalTransactions, 3);
-  assert.equal(paiseToRupees(r.reconciliation.openingBalancePaise), 12050000.25);
-  assert.equal(paiseToRupees(r.summary.totalCreditPaise), 240500);
-  assert.equal(paiseToRupees(r.summary.totalDebitPaise), 1900000);
-  assert.equal(paiseToRupees(r.reconciliation.statementClosingPaise), 10390500.25);
+  assert.equal(paiseToRupees(r.reconciliation.openingBalancePaise), -12050000.25);
+  assert.equal(paiseToRupees(r.summary.totalCreditPaise), 1900000);
+  assert.equal(paiseToRupees(r.summary.totalDebitPaise), 240500);
+  assert.equal(paiseToRupees(r.reconciliation.statementClosingPaise), -10390500.25);
+  assert.ok(!r.metadata.warnings.some(w => /opposite way/.test(w)), 'labels must not be reported as inverted');
+  assert.ok(r.metadata.warnings.some(w => /overdraft/i.test(w)));
   assert.equal(r.reconciliation.status, 'matched');
 });
